@@ -1,0 +1,23 @@
+services:
+  db:
+    image: postgres:16
+    container_name: legis_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: legis
+      POSTGRES_PASSWORD: legis
+      POSTGRES_DB: legis_transparencia
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7
+    container_name: legis_redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+
+volumes:
+  pgdata:

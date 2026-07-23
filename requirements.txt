@@ -1,0 +1,16 @@
+fastapi
+uvicorn[standard]
+httpx
+pydantic
+pydantic-settings
+sqlalchemy>=2.0
+alembic
+psycopg[binary]
+redis
+python-dotenv
+ruff
+pytest
+pytest-asyncio
+sqladmin
+pandera
+validate-docbr
