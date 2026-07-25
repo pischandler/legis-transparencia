@@ -1,0 +1,487 @@
+"""Modelos SQLAlchemy das tabelas núcleo (dados legislativos normalizados).
+
+Corresponde à Seção 8.1 e 8.2 do relatório técnico (`docs/relatorio-tecnico.md`),
+grupo *tabelas núcleo*. As tabelas de enriquecimento (Seção 8.3) e de indicadores
+derivados (Seção 8.4) NÃO são definidas aqui — entram em módulos próprios.
+
+Convenções aplicadas (ver CLAUDE.md):
+- Todo dado importado do SAPL preserva `sapl_id_origem` para rastreabilidade.
+- Restrições UNIQUE sobre `sapl_id_origem` são escopadas pelo pai já resolvido
+  (câmara, matéria, sessão), de modo que o upsert do harvester seja idempotente
+  e o mesmo `sapl_id` possa coexistir entre câmaras diferentes (multi-tenant).
+"""
+
+from __future__ import annotations
+
+import datetime
+
+from sqlalchemy import (
+    CHAR,
+    Boolean,
+    Date,
+    DateTime,
+    ForeignKey,
+    Integer,
+    MetaData,
+    Numeric,
+    SmallInteger,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
+from sqlalchemy.orm import (
+    DeclarativeBase,
+    Mapped,
+    mapped_column,
+    relationship,
+)
+
+# Convenção de nomes para constraints/índices — mantém as migrações do Alembic
+# estáveis e legíveis, evitando nomes autogerados aleatórios.
+NAMING_CONVENTION = {
+    "ix": "ix_%(column_0_label)s",
+    "uq": "uq_%(table_name)s_%(column_0_name)s",
+    "ck": "ck_%(table_name)s_%(constraint_name)s",
+    "fk": "fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s",
+    "pk": "pk_%(table_name)s",
+}
+
+
+class Base(DeclarativeBase):
+    metadata = MetaData(naming_convention=NAMING_CONVENTION)
+
+
+# ---------------------------------------------------------------------------
+# Estrutura institucional
+# ---------------------------------------------------------------------------
+
+
+class Municipio(Base):
+    __tablename__ = "municipios"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    codigo_ibge: Mapped[str] = mapped_column(String(7), unique=True, index=True)
+    nome: Mapped[str] = mapped_column(String(120))
+    uf: Mapped[str] = mapped_column(CHAR(2))
+    populacao_estimada: Mapped[int | None] = mapped_column(Integer)
+    ano_populacao: Mapped[int | None] = mapped_column(SmallInteger)
+    sistema_legislativo: Mapped[str | None] = mapped_column(String(30))
+    url_fonte_primaria: Mapped[str | None] = mapped_column(Text)
+    indice_completude: Mapped[float | None] = mapped_column(Numeric(5, 2))
+    atualizado_em: Mapped[datetime.datetime | None] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
+    camaras: Mapped[list[CamaraMunicipal]] = relationship(
+        back_populates="municipio", cascade="all, delete-orphan"
+    )
+
+
+class CamaraMunicipal(Base):
+    __tablename__ = "camaras_municipais"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    municipio_id: Mapped[int] = mapped_column(
+        ForeignKey("municipios.id"), unique=True, index=True
+    )
+    nome_oficial: Mapped[str] = mapped_column(String(200))
+    numero_cadeiras_atual: Mapped[int | None] = mapped_column(SmallInteger)
+    orgao_id_sapl: Mapped[int | None] = mapped_column(Integer)
+
+    municipio: Mapped[Municipio] = relationship(back_populates="camaras")
+    legislaturas: Mapped[list[Legislatura]] = relationship(
+        back_populates="camara", cascade="all, delete-orphan"
+    )
+    parlamentares: Mapped[list[Parlamentar]] = relationship(
+        back_populates="camara", cascade="all, delete-orphan"
+    )
+    materias: Mapped[list[MateriaLegislativa]] = relationship(
+        back_populates="camara", cascade="all, delete-orphan"
+    )
+    comissoes: Mapped[list[Comissao]] = relationship(
+        back_populates="camara", cascade="all, delete-orphan"
+    )
+    sessoes: Mapped[list[SessaoPlenaria]] = relationship(
+        back_populates="camara", cascade="all, delete-orphan"
+    )
+
+
+class Legislatura(Base):
+    __tablename__ = "legislaturas"
+    __table_args__ = (
+        UniqueConstraint("camara_id", "sapl_id_origem", name="uq_legislaturas_camara_sapl"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    camara_id: Mapped[int] = mapped_column(
+        ForeignKey("camaras_municipais.id"), index=True
+    )
+    sapl_id_origem: Mapped[int | None] = mapped_column(Integer)
+    numero: Mapped[int] = mapped_column(SmallInteger)
+    data_inicio: Mapped[datetime.date | None] = mapped_column(Date)
+    data_fim: Mapped[datetime.date | None] = mapped_column(Date)
+
+    camara: Mapped[CamaraMunicipal] = relationship(back_populates="legislaturas")
+    mandatos: Mapped[list[Mandato]] = relationship(
+        back_populates="legislatura", cascade="all, delete-orphan"
+    )
+    sessoes: Mapped[list[SessaoPlenaria]] = relationship(
+        back_populates="legislatura"
+    )
+
+
+class Partido(Base):
+    __tablename__ = "partidos"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    sigla: Mapped[str] = mapped_column(String(30), unique=True, index=True)
+    nome_completo: Mapped[str | None] = mapped_column(String(200))
+
+    mandatos: Mapped[list[Mandato]] = relationship(back_populates="partido")
+
+
+class Parlamentar(Base):
+    __tablename__ = "parlamentares"
+    __table_args__ = (
+        UniqueConstraint(
+            "camara_id", "sapl_id_origem", name="uq_parlamentares_camara_sapl"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    camara_id: Mapped[int] = mapped_column(
+        ForeignKey("camaras_municipais.id"), index=True
+    )
+    sapl_id_origem: Mapped[int | None] = mapped_column(Integer)
+    nome_completo: Mapped[str] = mapped_column(String(200))
+    nome_parlamentar: Mapped[str | None] = mapped_column(String(120))
+    sexo: Mapped[str | None] = mapped_column(CHAR(1))
+    email: Mapped[str | None] = mapped_column(String(150))
+    ativo: Mapped[bool | None] = mapped_column(Boolean, default=True)
+    url_foto: Mapped[str | None] = mapped_column(Text)
+
+    camara: Mapped[CamaraMunicipal] = relationship(back_populates="parlamentares")
+    mandatos: Mapped[list[Mandato]] = relationship(
+        back_populates="parlamentar", cascade="all, delete-orphan"
+    )
+    filiacoes: Mapped[list[FiliacaoPartidaria]] = relationship(
+        back_populates="parlamentar", cascade="all, delete-orphan"
+    )
+    autorias: Mapped[list[Autoria]] = relationship(back_populates="parlamentar")
+    votos: Mapped[list[VotoNominal]] = relationship(back_populates="parlamentar")
+    presencas: Mapped[list[Presenca]] = relationship(back_populates="parlamentar")
+
+
+class Mandato(Base):
+    __tablename__ = "mandatos"
+    __table_args__ = (
+        UniqueConstraint(
+            "parlamentar_id", "legislatura_id", name="uq_mandatos_parlamentar_legislatura"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    parlamentar_id: Mapped[int] = mapped_column(
+        ForeignKey("parlamentares.id"), index=True
+    )
+    legislatura_id: Mapped[int] = mapped_column(
+        ForeignKey("legislaturas.id"), index=True
+    )
+    partido_id: Mapped[int | None] = mapped_column(
+        ForeignKey("partidos.id"), index=True
+    )
+    sapl_id_origem: Mapped[int | None] = mapped_column(Integer)
+    votos_recebidos: Mapped[int | None] = mapped_column(Integer)
+    condicao: Mapped[str | None] = mapped_column(String(30))
+    situacao: Mapped[str | None] = mapped_column(String(30))
+    # Período efetivo do mandato em si — mais preciso que o período da
+    # legislatura (`legislaturas.data_inicio/data_fim`) para escopar cálculos
+    # como % de presença: um suplente que só assumiu a cadeira por parte da
+    # legislatura, ou um titular que saiu antes do fim dela, têm aqui o
+    # período real, não o da legislatura inteira. Nulo quando o SAPL não
+    # informa (fallback para o período da legislatura nesse caso).
+    data_inicio_mandato: Mapped[datetime.date | None] = mapped_column(Date)
+    data_fim_mandato: Mapped[datetime.date | None] = mapped_column(Date)
+
+    parlamentar: Mapped[Parlamentar] = relationship(back_populates="mandatos")
+    legislatura: Mapped[Legislatura] = relationship(back_populates="mandatos")
+    partido: Mapped[Partido | None] = relationship(back_populates="mandatos")
+
+
+class FiliacaoPartidaria(Base):
+    """Histórico de filiação partidária de um parlamentar ao longo do tempo.
+
+    Distinta de `Mandato` (que é vínculo com uma legislatura): uma filiação é o
+    período em que o parlamentar pertenceu a um partido, começando em `data` e
+    terminando em `data_desfiliacao` — nula quando a filiação ainda está vigente.
+    Um parlamentar pode ter várias filiações sucessivas (trocas de partido) que
+    não correspondem uma-a-uma a legislaturas, por isso não cabem em `mandatos`.
+    """
+
+    __tablename__ = "filiacoes_partidarias"
+    __table_args__ = (
+        UniqueConstraint(
+            "parlamentar_id",
+            "sapl_id_origem",
+            name="uq_filiacoes_partidarias_parlamentar_sapl",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    parlamentar_id: Mapped[int] = mapped_column(
+        ForeignKey("parlamentares.id"), index=True
+    )
+    partido_id: Mapped[int | None] = mapped_column(
+        ForeignKey("partidos.id"), index=True
+    )
+    sapl_id_origem: Mapped[int] = mapped_column(Integer)
+    data: Mapped[datetime.date | None] = mapped_column(Date)
+    data_desfiliacao: Mapped[datetime.date | None] = mapped_column(Date)
+
+    parlamentar: Mapped[Parlamentar] = relationship(back_populates="filiacoes")
+    partido: Mapped[Partido | None] = relationship()
+
+
+# ---------------------------------------------------------------------------
+# Matérias legislativas e tramitação
+# ---------------------------------------------------------------------------
+
+
+class MateriaLegislativa(Base):
+    __tablename__ = "materias_legislativas"
+    __table_args__ = (
+        UniqueConstraint(
+            "camara_id", "sapl_id_origem", name="uq_materias_camara_sapl"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    camara_id: Mapped[int] = mapped_column(
+        ForeignKey("camaras_municipais.id"), index=True
+    )
+    sapl_id_origem: Mapped[int | None] = mapped_column(Integer)
+    tipo: Mapped[str | None] = mapped_column(String(40))
+    numero: Mapped[int | None] = mapped_column(Integer)
+    ano: Mapped[int | None] = mapped_column(SmallInteger)
+    ementa: Mapped[str | None] = mapped_column(Text)
+    indexacao: Mapped[str | None] = mapped_column(Text)
+    tema_classificado: Mapped[str | None] = mapped_column(String(60))
+    data_apresentacao: Mapped[datetime.date | None] = mapped_column(Date)
+    situacao_atual: Mapped[str | None] = mapped_column(String(60))
+    url_texto_original: Mapped[str | None] = mapped_column(Text)
+
+    camara: Mapped[CamaraMunicipal] = relationship(back_populates="materias")
+    autorias: Mapped[list[Autoria]] = relationship(
+        back_populates="materia", cascade="all, delete-orphan"
+    )
+    tramitacoes: Mapped[list[Tramitacao]] = relationship(
+        back_populates="materia", cascade="all, delete-orphan"
+    )
+    pareceres: Mapped[list[Parecer]] = relationship(
+        back_populates="materia", cascade="all, delete-orphan"
+    )
+    votacoes: Mapped[list[Votacao]] = relationship(back_populates="materia")
+
+
+class Autoria(Base):
+    __tablename__ = "autorias"
+    __table_args__ = (
+        # Escopado por materia_id (já escopada por câmara via
+        # MateriaLegislativa.camara_id) em vez de globalmente, seguindo o
+        # mesmo padrão de `votacoes` (sessao_id, sapl_id_origem): o id de
+        # autoria só é único dentro da instância SAPL de origem, e mais de
+        # uma câmara será sincronizada a partir da Fase 2 em diante.
+        UniqueConstraint(
+            "materia_id", "sapl_id_origem", name="uq_autorias_materia_sapl_id_origem"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    materia_id: Mapped[int] = mapped_column(
+        ForeignKey("materias_legislativas.id"), index=True
+    )
+    parlamentar_id: Mapped[int] = mapped_column(
+        ForeignKey("parlamentares.id"), index=True
+    )
+    sapl_id_origem: Mapped[int] = mapped_column(Integer)
+    tipo_participacao: Mapped[str | None] = mapped_column(String(30))
+
+    materia: Mapped[MateriaLegislativa] = relationship(back_populates="autorias")
+    parlamentar: Mapped[Parlamentar] = relationship(back_populates="autorias")
+
+
+class Tramitacao(Base):
+    __tablename__ = "tramitacoes"
+    __table_args__ = (
+        UniqueConstraint(
+            "materia_id", "sapl_id_origem", name="uq_tramitacoes_materia_sapl"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    materia_id: Mapped[int] = mapped_column(
+        ForeignKey("materias_legislativas.id"), index=True
+    )
+    sapl_id_origem: Mapped[int | None] = mapped_column(Integer)
+    data: Mapped[datetime.date | None] = mapped_column(Date)
+    unidade_local: Mapped[str | None] = mapped_column(String(200))
+    status_descricao: Mapped[str | None] = mapped_column(Text)
+
+    materia: Mapped[MateriaLegislativa] = relationship(back_populates="tramitacoes")
+
+
+class Comissao(Base):
+    __tablename__ = "comissoes"
+    __table_args__ = (
+        UniqueConstraint(
+            "camara_id", "sapl_id_origem", name="uq_comissoes_camara_sapl"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    camara_id: Mapped[int] = mapped_column(
+        ForeignKey("camaras_municipais.id"), index=True
+    )
+    sapl_id_origem: Mapped[int | None] = mapped_column(Integer)
+    nome: Mapped[str] = mapped_column(String(200))
+    tipo: Mapped[str | None] = mapped_column(String(40))
+    ativa: Mapped[bool | None] = mapped_column(Boolean, default=True)
+
+    camara: Mapped[CamaraMunicipal] = relationship(back_populates="comissoes")
+    pareceres: Mapped[list[Parecer]] = relationship(back_populates="comissao")
+
+
+class Parecer(Base):
+    __tablename__ = "pareceres"
+    __table_args__ = (
+        UniqueConstraint(
+            "materia_id", "sapl_id_origem", name="uq_pareceres_materia_sapl"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    materia_id: Mapped[int] = mapped_column(
+        ForeignKey("materias_legislativas.id"), index=True
+    )
+    comissao_id: Mapped[int | None] = mapped_column(
+        ForeignKey("comissoes.id"), index=True
+    )
+    parlamentar_id: Mapped[int | None] = mapped_column(
+        ForeignKey("parlamentares.id"), index=True
+    )
+    sapl_id_origem: Mapped[int | None] = mapped_column(Integer)
+    tipo_parecer: Mapped[str | None] = mapped_column(String(40))
+    resultado: Mapped[str | None] = mapped_column(String(40))
+    data: Mapped[datetime.date | None] = mapped_column(Date)
+
+    materia: Mapped[MateriaLegislativa] = relationship(back_populates="pareceres")
+    comissao: Mapped[Comissao | None] = relationship(back_populates="pareceres")
+    parlamentar: Mapped[Parlamentar | None] = relationship()
+
+
+# ---------------------------------------------------------------------------
+# Sessões plenárias, presença e votações
+# ---------------------------------------------------------------------------
+
+
+class SessaoPlenaria(Base):
+    __tablename__ = "sessoes_plenarias"
+    __table_args__ = (
+        UniqueConstraint(
+            "camara_id", "sapl_id_origem", name="uq_sessoes_camara_sapl"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    camara_id: Mapped[int] = mapped_column(
+        ForeignKey("camaras_municipais.id"), index=True
+    )
+    legislatura_id: Mapped[int | None] = mapped_column(
+        ForeignKey("legislaturas.id"), index=True
+    )
+    sapl_id_origem: Mapped[int | None] = mapped_column(Integer)
+    data: Mapped[datetime.date | None] = mapped_column(Date)
+    tipo_sessao: Mapped[str | None] = mapped_column(String(40))
+
+    camara: Mapped[CamaraMunicipal] = relationship(back_populates="sessoes")
+    legislatura: Mapped[Legislatura | None] = relationship(back_populates="sessoes")
+    presencas: Mapped[list[Presenca]] = relationship(
+        back_populates="sessao", cascade="all, delete-orphan"
+    )
+    votacoes: Mapped[list[Votacao]] = relationship(back_populates="sessao")
+
+
+class Presenca(Base):
+    __tablename__ = "presencas"
+    __table_args__ = (
+        UniqueConstraint(
+            "sessao_id", "parlamentar_id", name="uq_presencas_sessao_parlamentar"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    sessao_id: Mapped[int] = mapped_column(
+        ForeignKey("sessoes_plenarias.id"), index=True
+    )
+    parlamentar_id: Mapped[int] = mapped_column(
+        ForeignKey("parlamentares.id"), index=True
+    )
+    presente: Mapped[bool | None] = mapped_column(Boolean)
+    justificativa: Mapped[str | None] = mapped_column(Text)
+
+    sessao: Mapped[SessaoPlenaria] = relationship(back_populates="presencas")
+    parlamentar: Mapped[Parlamentar] = relationship(back_populates="presencas")
+
+
+class Votacao(Base):
+    __tablename__ = "votacoes"
+    __table_args__ = (
+        UniqueConstraint(
+            "sessao_id", "sapl_id_origem", name="uq_votacoes_sessao_sapl"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    materia_id: Mapped[int | None] = mapped_column(
+        ForeignKey("materias_legislativas.id"), index=True
+    )
+    sessao_id: Mapped[int | None] = mapped_column(
+        ForeignKey("sessoes_plenarias.id"), index=True
+    )
+    sapl_id_origem: Mapped[int | None] = mapped_column(Integer)
+    data_hora: Mapped[datetime.datetime | None] = mapped_column(DateTime)
+    tipo: Mapped[str | None] = mapped_column(String(20))
+    resultado: Mapped[str | None] = mapped_column(String(30))
+    votos_sim: Mapped[int | None] = mapped_column(SmallInteger)
+    votos_nao: Mapped[int | None] = mapped_column(SmallInteger)
+    abstencoes: Mapped[int | None] = mapped_column(SmallInteger)
+
+    materia: Mapped[MateriaLegislativa | None] = relationship(
+        back_populates="votacoes"
+    )
+    sessao: Mapped[SessaoPlenaria | None] = relationship(back_populates="votacoes")
+    votos_nominais: Mapped[list[VotoNominal]] = relationship(
+        back_populates="votacao", cascade="all, delete-orphan"
+    )
+
+
+class VotoNominal(Base):
+    __tablename__ = "votos_nominais"
+    __table_args__ = (
+        UniqueConstraint(
+            "votacao_id", "parlamentar_id", name="uq_votos_nominais_votacao_parlamentar"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    votacao_id: Mapped[int] = mapped_column(
+        ForeignKey("votacoes.id"), index=True
+    )
+    parlamentar_id: Mapped[int] = mapped_column(
+        ForeignKey("parlamentares.id"), index=True
+    )
+    voto: Mapped[str | None] = mapped_column(String(15))
+
+    votacao: Mapped[Votacao] = relationship(back_populates="votos_nominais")
+    parlamentar: Mapped[Parlamentar] = relationship(back_populates="votos")
