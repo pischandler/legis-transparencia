@@ -14,3 +14,4 @@ pytest-asyncio
 sqladmin
 pandera
 validate-docbr
+tqdm
