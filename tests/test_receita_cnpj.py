@@ -19,7 +19,7 @@ import datetime
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import inspect, select
 
 from db.enriquecimento import DoacaoCampanhaTse, EmpresaCnpj
 from harvester.receita.client import (
@@ -289,6 +289,12 @@ class TestSyncEmpresasCnpj:
     @pytest.mark.asyncio
     async def test_sync_completo_com_falha_individual_nao_aborta_lote(self, db_session):
         session = db_session
+        # sync_empresas_cnpj também upserta socios_empresas (QSA) desde a
+        # Tarefa A — pula se a tabela ainda não foi migrada neste banco (ver
+        # tests/test_receita_qsa.py para o porquê: não aplicamos migração no
+        # banco de dev compartilhado como parte daquela tarefa).
+        if not inspect(session.get_bind()).has_table("socios_empresas"):
+            pytest.skip("tabela socios_empresas ainda não migrada neste banco.")
         _neutralizar_cnpjs_preexistentes(session)
         for i, cnpj in enumerate(["11222333000181", "22333444000199"]):
             session.add(

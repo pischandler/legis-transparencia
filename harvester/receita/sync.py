@@ -1,10 +1,17 @@
-"""Sincronização de dados cadastrais de CNPJ para `empresas_cnpj`.
+"""Sincronização de dados cadastrais de CNPJ para `empresas_cnpj` e `socios_empresas`.
 
 Popula `empresas_cnpj` a partir dos CNPJs já presentes em
 `doacoes_campanha_tse.cnpj_cpf_doador` (`tipo_documento_doador='CNPJ'` — CPFs
 ficam de fora por construção: estão hasheados em `doacoes_campanha_tse`, ver
 `db/privacy.py`, e este módulo nunca os consulta). Upsert idempotente por
 `cnpj` (chave primária de `EmpresaCnpj`).
+
+A mesma resposta da fonte já traz o campo `qsa` (quadro de sócios e
+administradores) — não é uma chamada HTTP extra, só passa a aproveitar um
+campo que antes era descartado. Cada CNPJ sincronizado também sincroniza seus
+sócios em `socios_empresas` (`_upsert_socios`), inclusive removendo sócios que
+saíram da empresa (ver docstring de `db.enriquecimento.SocioEmpresa` e de
+`_upsert_socios`).
 
 Deliberadamente **não importa nada de `harvester.receita.client` além da
 função/exceções de consulta e do schema de resposta** — a lógica de "quais
@@ -33,11 +40,11 @@ import logging
 from dataclasses import dataclass, field
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
-from db.enriquecimento import DoacaoCampanhaTse, EmpresaCnpj
+from db.enriquecimento import DoacaoCampanhaTse, EmpresaCnpj, SocioEmpresa
 from harvester.receita.client import (
     BASE_URL_PADRAO,
     CnpjNaoEncontrado,
@@ -76,6 +83,12 @@ class ResultadoSyncEmpresasCnpj:
     pulados_recentes: int = 0
     nao_encontrados: list[str] = field(default_factory=list)
     falhados: list[tuple[str, str]] = field(default_factory=list)
+    # Sócios (QSA) upsertados/removidos ao longo de todas as empresas do lote
+    # — ver `_upsert_socios`. Não é "quantas empresas têm sócio", é a soma de
+    # linhas em `socios_empresas` tocadas, para auditar o volume real do que
+    # foi gravado (CLAUDE.md: todo dado derivado deve ser auditável).
+    socios_upsertados: int = 0
+    socios_removidos: int = 0
 
     @property
     def total_consultado(self) -> int:
@@ -147,6 +160,66 @@ def _upsert_empresa(session: Session, row: dict[str, object]) -> bool:
     return not existia
 
 
+def _socios_para_rows(empresa: EmpresaReceita) -> list[dict[str, object]]:
+    return [
+        {
+            "empresa_cnpj": empresa.cnpj,
+            "nome_socio": socio.nome_socio,
+            "cpf_cnpj_socio_mascarado": socio.documento_mascarado,
+            "qualificacao": socio.qualificacao,
+            "data_entrada": socio.data_entrada,
+        }
+        for socio in empresa.qsa
+    ]
+
+
+def _upsert_socios(session: Session, empresa_cnpj: str, rows: list[dict[str, object]]) -> tuple[int, int]:
+    """Sincroniza `socios_empresas` para uma empresa com o `qsa` atual da fonte.
+
+    `qsa` é o quadro *atual* de sócios, não um histórico (ver docstring de
+    `db.enriquecimento.SocioEmpresa`) — um sócio que saiu da empresa
+    simplesmente some da lista na próxima consulta, não vem marcado como
+    "removido". Por isso este upsert também **remove** do banco qualquer
+    sócio já gravado para `empresa_cnpj` que não esteja mais no `rows` atual;
+    sem isso, `socios_empresas` acumularia sócios desatualizados para sempre.
+
+    Retorna `(upserts, removidos)`. Note: dois sócios distintos com
+    `cpf_cnpj_socio_mascarado is None` (campo ausente na fonte, nunca
+    observado ao vivo mas não impossível) não são distinguidos pela chave
+    natural do upsert — cada um viraria uma linha nova a cada execução em vez
+    de atualizar a mesma, já que `NULL` nunca colide consigo mesmo em uma
+    UNIQUE constraint do Postgres.
+    """
+    chaves_atuais = {
+        (row["cpf_cnpj_socio_mascarado"], row["nome_socio"]) for row in rows
+    }
+
+    if rows:
+        table = SocioEmpresa.__table__
+        stmt = pg_insert(table).values(rows)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["empresa_cnpj", "cpf_cnpj_socio_mascarado", "nome_socio"],
+            set_={
+                "qualificacao": stmt.excluded["qualificacao"],
+                "data_entrada": stmt.excluded["data_entrada"],
+                "atualizado_em": func.now(),
+            },
+        )
+        session.execute(stmt)
+
+    existentes = session.scalars(
+        select(SocioEmpresa).where(SocioEmpresa.empresa_cnpj == empresa_cnpj)
+    ).all()
+    removidos = 0
+    for socio in existentes:
+        if (socio.cpf_cnpj_socio_mascarado, socio.nome_socio) not in chaves_atuais:
+            session.delete(socio)
+            removidos += 1
+
+    session.commit()
+    return len(rows), removidos
+
+
 async def sync_empresas_cnpj(
     session: Session,
     *,
@@ -207,6 +280,11 @@ async def sync_empresas_cnpj(
                     resultado.inseridos += 1
                 else:
                     resultado.atualizados += 1
+                socios_upsertados, socios_removidos = _upsert_socios(
+                    session, empresa.cnpj, _socios_para_rows(empresa)
+                )
+                resultado.socios_upsertados += socios_upsertados
+                resultado.socios_removidos += socios_removidos
 
             if i < len(cnpjs) - 1:
                 await asyncio.sleep(delay_segundos)
@@ -216,12 +294,15 @@ async def sync_empresas_cnpj(
 
     logger.info(
         "Sincronização concluída: %d inseridos, %d atualizados, %d pulados "
-        "(recentes), %d não encontrados, %d falhados.",
+        "(recentes), %d não encontrados, %d falhados, %d sócios upsertados, "
+        "%d sócios removidos.",
         resultado.inseridos,
         resultado.atualizados,
         resultado.pulados_recentes,
         len(resultado.nao_encontrados),
         len(resultado.falhados),
+        resultado.socios_upsertados,
+        resultado.socios_removidos,
     )
     return resultado
 
@@ -248,6 +329,7 @@ async def sync_cnpj_avulso(
             await client.aclose()
 
     _upsert_empresa(session, _empresa_para_row(empresa))
+    _upsert_socios(session, empresa.cnpj, _socios_para_rows(empresa))
     resultado = session.get(EmpresaCnpj, cnpj)
     assert resultado is not None
     return resultado

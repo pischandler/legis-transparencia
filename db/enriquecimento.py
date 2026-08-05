@@ -244,6 +244,91 @@ class EmpresaCnpj(Base):
     )
 
 
+class SocioEmpresa(Base):
+    """Sócio ou administrador de uma empresa — quadro de sócios e administradores (QSA).
+
+    Fonte: o **mesmo** payload de `GET /<cnpj>` do minha-receita já consultado
+    por `harvester/receita/sync.py` para popular `empresas_cnpj` — o campo
+    `qsa` (lista) já vinha na resposta e, até aqui, era descartado (
+    `harvester/receita/client.py::EmpresaReceita` usa `extra="ignore"`). Não é
+    uma chamada nova à fonte, só passa a aproveitar um campo que já chegava.
+
+    Estrutura **confirmada ao vivo** (não presumida) contra CNPJs reais de
+    Cascavel já presentes em `empresas_cnpj` (ex.: `04008938000109`, GRAFICA
+    POSITIVA LTDA; `28067410000179`, ELEGIS GESTAO ESTRATEGICA) em 2026-08-05.
+    Cada item de `qsa` trouxe consistentemente estes 14 campos: `pais`,
+    `nome_socio`, `codigo_pais`, `faixa_etaria`, `cnpj_cpf_do_socio`,
+    `qualificacao_socio`, `codigo_faixa_etaria`, `data_entrada_sociedade`,
+    `identificador_de_socio`, `cpf_representante_legal`,
+    `nome_representante_legal`, `codigo_qualificacao_socio`,
+    `qualificacao_representante_legal`,
+    `codigo_qualificacao_representante_legal`. Só 4 são armazenados aqui
+    (`nome_socio`, `cnpj_cpf_do_socio` -> `cpf_cnpj_socio_mascarado`,
+    `qualificacao_socio` -> `qualificacao`, `data_entrada_sociedade` ->
+    `data_entrada`) — faixa etária, dados de representante legal,
+    identificador PF/PJ/estrangeiro e país ficam fora do escopo atual, mesmo
+    critério de `EmpresaReceita` para o resto da resposta. Quando a empresa
+    não tem sócio cadastrado (comum em comitês financeiros de campanha, ex.:
+    `56380452000109`) ou quando é o caso de um partido político nacional
+    (estrutura jurídica sem QSA tradicional, ex.: `08730637000145`), `qsa`
+    vem como lista vazia `[]` — não `null` nem chave ausente — e nenhuma linha
+    é gravada para o `cnpj`.
+
+    `cnpj_cpf_do_socio` já vem **mascarado pela própria fonte** quando é CPF
+    de pessoa física — ex. `***106879**` (3 asteriscos, 6 dígitos centrais, 2
+    asteriscos, em todos os sócios pessoa física observados). Este projeto
+    nunca tenta desmascarar (CLAUDE.md: CPF sempre com hash/truncamento,
+    mesmo quando a fonte original já é pública) — a coluna grava exatamente a
+    string que vier da fonte, mascarada ou não (sócio pessoa jurídica traria
+    CNPJ em claro, que não é dado pessoal — `db/privacy.py` —, mas esse caso
+    não apareceu em nenhum dos CNPJs reais inspecionados).
+
+    Sem id próprio de sócio na fonte (diferente do `sq_receita_origem` do
+    TSE), então a chave natural de upsert idempotente é `(empresa_cnpj,
+    cpf_cnpj_socio_mascarado, nome_socio)`: `qsa` reflete o quadro *atual* da
+    empresa (só sócios ativos, não histórico), então dentro de uma mesma
+    empresa o par (documento mascarado, nome completo) identifica um sócio na
+    prática — uma colisão exigiria dois sócios distintos com os mesmos 6
+    dígitos centrais do CPF *e* o mesmo nome completo, o que não ocorreu em
+    nenhum dos CNPJs reais inspecionados. `data_entrada` fica de fora da
+    chave de propósito: é o dado mais provável de a fonte corrigir/atualizar
+    entre execuções para o mesmo sócio, e colocá-lo na chave faria uma simples
+    correção de data virar uma linha duplicada em vez de um update.
+    """
+
+    __tablename__ = "socios_empresas"
+    __table_args__ = (
+        UniqueConstraint(
+            "empresa_cnpj",
+            "cpf_cnpj_socio_mascarado",
+            "nome_socio",
+            name="uq_socios_empresas_socio",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    # Sem ON DELETE CASCADE deliberado: uma empresa nunca é removida de
+    # `empresas_cnpj` pelo harvester (só upsert), então não há necessidade de
+    # propagar remoção — e um DELETE manual acidental em `empresas_cnpj` deve
+    # falhar ruidosamente (FK), não apagar sócios em silêncio.
+    empresa_cnpj: Mapped[str] = mapped_column(
+        ForeignKey("empresas_cnpj.cnpj"), index=True
+    )
+    nome_socio: Mapped[str] = mapped_column(String(200))
+    # Mascarado pela própria fonte quando é CPF (ver docstring da classe) —
+    # nunca gravar aqui um documento desmascarado.
+    cpf_cnpj_socio_mascarado: Mapped[str | None] = mapped_column(String(20))
+    qualificacao: Mapped[str | None] = mapped_column(String(80))
+    data_entrada: Mapped[datetime.date | None] = mapped_column(Date)
+    # Última vez que este sócio foi visto/atualizado na fonte — mesmo padrão
+    # de `EmpresaCnpj.atualizado_em`.
+    atualizado_em: Mapped[datetime.datetime | None] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
+    empresa: Mapped[EmpresaCnpj] = relationship()
+
+
 class ContratoPNCP(Base):
     """Contrato/empenho publicado no PNCP (Portal Nacional de Contratações Públicas).
 

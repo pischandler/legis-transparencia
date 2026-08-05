@@ -27,7 +27,9 @@ import re
 import sys
 
 from dotenv import load_dotenv
+from sqlalchemy import select
 
+from db.enriquecimento import SocioEmpresa
 from db.session import SessionLocal
 from harvester.receita.client import (
     BASE_URL_PADRAO,
@@ -111,7 +113,9 @@ def _sincronizar(args: argparse.Namespace) -> int:
         f"{resultado.pulados_recentes} pulado(s) (já recentes), "
         f"{len(resultado.nao_encontrados)} não encontrado(s), "
         f"{len(resultado.falhados)} falhado(s). "
-        f"({resultado.total_consultado} consultado(s) no total.)"
+        f"({resultado.total_consultado} consultado(s) no total.)\n"
+        f"Sócios (QSA): {resultado.socios_upsertados} upsertado(s), "
+        f"{resultado.socios_removidos} removido(s) (saíram da sociedade)."
     )
     if resultado.nao_encontrados:
         print("\nNão encontrados:")
@@ -138,12 +142,30 @@ def _consultar(args: argparse.Namespace) -> int:
             print(f"Erro ao consultar {cnpj}: {exc}", file=sys.stderr)
             return 1
 
+        # Consultado dentro do `with` (sessão ainda aberta) — `empresa`
+        # sobrevive ao fechamento (expire_on_commit=False, ver db/session.py),
+        # mas uma nova query como esta não.
+        socios = session.scalars(
+            select(SocioEmpresa).where(SocioEmpresa.empresa_cnpj == empresa.cnpj)
+        ).all()
+
     print(f"\ncnpj:                {empresa.cnpj}")
     print(f"razao_social:        {empresa.razao_social}")
     print(f"nome_fantasia:       {empresa.nome_fantasia}")
     print(f"cnae_principal:      {empresa.cnae_principal}")
     print(f"situacao_cadastral:  {empresa.situacao_cadastral}")
     print(f"data_abertura:       {empresa.data_abertura}")
+
+    if socios:
+        print("socios (QSA):")
+        for socio in socios:
+            print(
+                f"  {socio.nome_socio} — {socio.qualificacao} "
+                f"(doc. {socio.cpf_cnpj_socio_mascarado}, "
+                f"entrada {socio.data_entrada})"
+            )
+    else:
+        print("socios (QSA):      nenhum sócio cadastrado na fonte.")
     return 0
 
 
