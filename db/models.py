@@ -102,6 +102,9 @@ class CamaraMunicipal(Base):
     comissoes: Mapped[list[Comissao]] = relationship(
         back_populates="camara", cascade="all, delete-orphan"
     )
+    normas: Mapped[list[NormaJuridica]] = relationship(
+        back_populates="camara", cascade="all, delete-orphan"
+    )
     sessoes: Mapped[list[SessaoPlenaria]] = relationship(
         back_populates="camara", cascade="all, delete-orphan"
     )
@@ -171,6 +174,9 @@ class Parlamentar(Base):
     autorias: Mapped[list[Autoria]] = relationship(back_populates="parlamentar")
     votos: Mapped[list[VotoNominal]] = relationship(back_populates="parlamentar")
     presencas: Mapped[list[Presenca]] = relationship(back_populates="parlamentar")
+    presencas_ordem_dia: Mapped[list[PresencaOrdemDia]] = relationship(
+        back_populates="parlamentar"
+    )
 
 
 class Mandato(Base):
@@ -282,6 +288,7 @@ class MateriaLegislativa(Base):
         back_populates="materia", cascade="all, delete-orphan"
     )
     votacoes: Mapped[list[Votacao]] = relationship(back_populates="materia")
+    normas: Mapped[list[NormaJuridica]] = relationship(back_populates="materia")
 
 
 class Autoria(Base):
@@ -380,6 +387,53 @@ class Parecer(Base):
     parlamentar: Mapped[Parlamentar | None] = relationship()
 
 
+class NormaJuridica(Base):
+    """Norma jurídica promulgada (lei, decreto legislativo, resolução etc.).
+
+    O resultado normativo de uma matéria que tramitou e foi aprovada — a "saída"
+    do processo legislativo, distinta da matéria (a "entrada"/proposta). O
+    vínculo com a matéria de origem é `materia_id` (campo `materia` no payload do
+    SAPL), **nulo** para normas sem projeto de origem registrado (ex.: decretos
+    administrativos). Escopada por câmara como as demais tabelas núcleo, para
+    upsert idempotente por `(camara_id, sapl_id_origem)` e coexistência
+    multi-câmara na Fase 2.
+
+    `tipo` cobre Lei Ordinária, Lei Complementar, Decreto Legislativo, Resolução
+    e Emenda à Lei Orgânica — apesar do indicador derivado
+    `total_leis_promulgadas` usar "leis" no nome, ele conta qualquer norma aqui.
+    """
+
+    __tablename__ = "normas_juridicas"
+    __table_args__ = (
+        UniqueConstraint(
+            "camara_id", "sapl_id_origem", name="uq_normas_camara_sapl"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    camara_id: Mapped[int] = mapped_column(
+        ForeignKey("camaras_municipais.id"), index=True
+    )
+    materia_id: Mapped[int | None] = mapped_column(
+        ForeignKey("materias_legislativas.id"), index=True
+    )
+    sapl_id_origem: Mapped[int | None] = mapped_column(Integer)
+    tipo: Mapped[str | None] = mapped_column(String(40))
+    # `numero` é string na origem ("203", "7.963", às vezes com complemento) —
+    # preservado como texto para não perder formatação nem introduzir conversão
+    # lossy (ao contrário de `materias_legislativas.numero`, que é inteiro puro).
+    numero: Mapped[str | None] = mapped_column(String(20))
+    ano: Mapped[int | None] = mapped_column(SmallInteger)
+    data: Mapped[datetime.date | None] = mapped_column(Date)
+    ementa: Mapped[str | None] = mapped_column(Text)
+    url_texto_integral: Mapped[str | None] = mapped_column(Text)
+
+    camara: Mapped[CamaraMunicipal] = relationship(back_populates="normas")
+    materia: Mapped[MateriaLegislativa | None] = relationship(
+        back_populates="normas"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Sessões plenárias, presença e votações
 # ---------------------------------------------------------------------------
@@ -409,6 +463,9 @@ class SessaoPlenaria(Base):
     presencas: Mapped[list[Presenca]] = relationship(
         back_populates="sessao", cascade="all, delete-orphan"
     )
+    presencas_ordem_dia: Mapped[list[PresencaOrdemDia]] = relationship(
+        back_populates="sessao", cascade="all, delete-orphan"
+    )
     votacoes: Mapped[list[Votacao]] = relationship(back_populates="sessao")
 
 
@@ -432,6 +489,44 @@ class Presenca(Base):
 
     sessao: Mapped[SessaoPlenaria] = relationship(back_populates="presencas")
     parlamentar: Mapped[Parlamentar] = relationship(back_populates="presencas")
+
+
+class PresencaOrdemDia(Base):
+    """Presença do parlamentar **na ordem do dia** de uma sessão.
+
+    Mais granular que `Presenca` (presença na sessão como um todo): a ordem do
+    dia é o momento em que as votações acontecem, então estar presente aqui é
+    "esteve na hora de votar", não apenas "compareceu à sessão". São conceitos
+    distintos e convivem — daí uma tabela separada, não uma coluna em
+    `presencas`. Origem: endpoint `sessao/presencaordemdia` do SAPL, que, como
+    `sessaoplenariapresenca`, só lista comparecimentos (não há linha para
+    ausência), então cada linha sincronizada implica presença confirmada.
+    """
+
+    __tablename__ = "presencas_ordem_dia"
+    __table_args__ = (
+        UniqueConstraint(
+            "sessao_id",
+            "parlamentar_id",
+            name="uq_presencas_ordem_dia_sessao_parlamentar",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    sessao_id: Mapped[int] = mapped_column(
+        ForeignKey("sessoes_plenarias.id"), index=True
+    )
+    parlamentar_id: Mapped[int] = mapped_column(
+        ForeignKey("parlamentares.id"), index=True
+    )
+    presente: Mapped[bool | None] = mapped_column(Boolean)
+
+    sessao: Mapped[SessaoPlenaria] = relationship(
+        back_populates="presencas_ordem_dia"
+    )
+    parlamentar: Mapped[Parlamentar] = relationship(
+        back_populates="presencas_ordem_dia"
+    )
 
 
 class Votacao(Base):

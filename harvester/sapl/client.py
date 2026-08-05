@@ -21,7 +21,7 @@ from datetime import date, datetime
 from typing import Any, Self
 
 import httpx
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from tqdm import tqdm
 
 logger = logging.getLogger(__name__)
@@ -91,6 +91,15 @@ class SaplSessaoPlenaria(_SaplModel):
 
 
 class SaplSessaoPlenariaPresenca(_SaplModel):
+    id: int
+    sessao_plenaria: int
+    parlamentar: int
+
+
+class SaplPresencaOrdemDia(_SaplModel):
+    # Mesma forma de SaplSessaoPlenariaPresenca, mas do endpoint
+    # sessao/presencaordemdia — presença durante a ordem do dia (hora de votar),
+    # não a sessão inteira. Modelo próprio por serem conceitos distintos.
     id: int
     sessao_plenaria: int
     parlamentar: int
@@ -182,6 +191,38 @@ class SaplMandato(_SaplModel):
     votos_recebidos: int | None = None
 
 
+class SaplComissao(_SaplModel):
+    id: int
+    nome: str
+    sigla: str | None = None
+    tipo: int | None = None
+    ativa: bool | None = None
+
+
+class SaplNormaJuridica(_SaplModel):
+    id: int
+    tipo: int | None = None
+    # `numero` vem como string na origem ("203", "7963") — preservado como texto.
+    numero: str | None = None
+    ano: int | None = None
+    data: date | None = None
+    ementa: str | None = None
+    # matéria de origem (pode ser nula p/ normas sem projeto de origem no SAPL).
+    materia: int | None = None
+    texto_integral: str | None = None
+
+
+class SaplTramitacao(_SaplModel):
+    id: int
+    materia: int
+    data_tramitacao: date | None = None
+    status: int | None = None
+    # Só a unidade ATUAL (onde a matéria está) é modelada em `tramitacoes`
+    # (ver Tabela 6, docs/relatorio-tecnico.md) — `unidade_tramitacao_destino`
+    # não tem coluna correspondente no schema núcleo.
+    unidade_tramitacao_local: int | None = None
+
+
 # ---------------------------------------------------------------------------
 # Schemas auxiliares — usados internamente pelo sync.py para resolver vínculos
 # que a API não expõe diretamente (ex.: RegistroVotacao não referencia a sessão
@@ -205,6 +246,15 @@ class _TipoLookup(_SaplModel):
     id: int
     nome: str | None = None
     descricao: str | None = None
+
+
+class _UnidadeTramitacaoLookup(_SaplModel):
+    """`materia/unidadetramitacao` não expõe `nome`/`descricao` — é uma tabela
+    polimórfica (comissão, órgão ou parlamentar) cujo único campo com o nome
+    já resolvido pro humano ler é o `__str__` que a própria API calcula."""
+
+    id: int
+    resumo: str | None = Field(default=None, alias="__str__")
 
 
 class SaplClient:
@@ -356,6 +406,10 @@ class SaplClient:
         raw = await self._fetch_all_raw("sessao/sessaoplenariapresenca", filters)
         return [SaplSessaoPlenariaPresenca.model_validate(r) for r in raw]
 
+    async def get_presencas_ordem_dia(self, **filters: Any) -> list[SaplPresencaOrdemDia]:
+        raw = await self._fetch_all_raw("sessao/presencaordemdia", filters)
+        return [SaplPresencaOrdemDia.model_validate(r) for r in raw]
+
     async def get_registros_votacao(self, **filters: Any) -> list[SaplRegistroVotacao]:
         raw = await self._fetch_all_raw("sessao/registrovotacao", filters)
         return [SaplRegistroVotacao.model_validate(r) for r in raw]
@@ -389,6 +443,18 @@ class SaplClient:
         raw = await self._fetch_all_raw("parlamentares/mandato", filters)
         return [SaplMandato.model_validate(r) for r in raw]
 
+    async def get_comissoes(self, **filters: Any) -> list[SaplComissao]:
+        raw = await self._fetch_all_raw("comissoes/comissao", filters)
+        return [SaplComissao.model_validate(r) for r in raw]
+
+    async def get_tramitacoes(self, **filters: Any) -> list[SaplTramitacao]:
+        raw = await self._fetch_all_raw("materia/tramitacao", filters)
+        return [SaplTramitacao.model_validate(r) for r in raw]
+
+    async def get_normas_juridicas(self, **filters: Any) -> list[SaplNormaJuridica]:
+        raw = await self._fetch_all_raw("norma/normajuridica", filters)
+        return [SaplNormaJuridica.model_validate(r) for r in raw]
+
     # -- Endpoints auxiliares (resolução de vínculos e lookups) ---------------
 
     async def get_ordens_dia(self) -> list[SaplOrdemDiaRef]:
@@ -413,3 +479,23 @@ class SaplClient:
         raw = await self._fetch_all_raw("sessao/tiporesultadovotacao")
         items = [_TipoLookup.model_validate(r) for r in raw]
         return {i.id: (i.nome or "")[:30] for i in items}
+
+    async def get_tipos_comissao(self) -> dict[int, str]:
+        raw = await self._fetch_all_raw("comissoes/tipocomissao")
+        items = [_TipoLookup.model_validate(r) for r in raw]
+        return {i.id: (i.nome or "")[:40] for i in items}
+
+    async def get_status_tramitacao(self) -> dict[int, str]:
+        raw = await self._fetch_all_raw("materia/statustramitacao")
+        items = [_TipoLookup.model_validate(r) for r in raw]
+        return {i.id: (i.descricao or i.nome or "") for i in items}
+
+    async def get_tipos_norma(self) -> dict[int, str]:
+        raw = await self._fetch_all_raw("norma/tiponormajuridica")
+        items = [_TipoLookup.model_validate(r) for r in raw]
+        return {i.id: (i.descricao or i.nome or "")[:40] for i in items}
+
+    async def get_unidades_tramitacao(self) -> dict[int, str]:
+        raw = await self._fetch_all_raw("materia/unidadetramitacao")
+        items = [_UnidadeTramitacaoLookup.model_validate(r) for r in raw]
+        return {i.id: (i.resumo or "")[:200] for i in items}

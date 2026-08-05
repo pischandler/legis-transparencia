@@ -9,12 +9,18 @@ from sqlalchemy.orm import joinedload
 from api.deps import SessionDep
 from api.pagination import CursorPage, CursorParamsDep, SortKey, keyset_paginate
 from api.schemas import (
+    AlertaTetoOut,
     CamaraOut,
     LegislaturaOut,
     MateriasDistribuicaoOut,
     ParlamentarIndicadoresOut,
 )
-from db.indicators import IdxCoesaoPartidaria, IdxProdutividadeParlamentar
+from db.indicators import (
+    AlertaTetoConstitucional,
+    IdxCoesaoPartidaria,
+    IdxProdutividadeParlamentar,
+    legislatura_atual,
+)
 from db.models import (
     CamaraMunicipal,
     FiliacaoPartidaria,
@@ -50,34 +56,6 @@ def listar_camaras(params: CursorParamsDep, session: SessionDep) -> CursorPage[C
         .options(joinedload(CamaraMunicipal.municipio))
     )
     return keyset_paginate(session, stmt, _SORT, params)
-
-
-def _legislatura_atual(legislaturas: list[Legislatura]) -> Legislatura | None:
-    """A legislatura "atual": a que contém a data de hoje ou, na falta dessa, a
-    mais recente sem `data_fim`; por fim, a de maior número.
-
-    Recebe a lista já carregada (evita nova consulta) para poder computar essa
-    propriedade cross-row com o conjunto inteiro.
-    """
-    if not legislaturas:
-        return None
-    hoje = datetime.datetime.now(tz=datetime.UTC).date()
-    contendo = [
-        leg
-        for leg in legislaturas
-        if leg.data_inicio is not None
-        and leg.data_inicio <= hoje
-        and (leg.data_fim is None or leg.data_fim >= hoje)
-    ]
-    if contendo:
-        return max(contendo, key=lambda leg: (leg.data_inicio, leg.numero))
-    sem_fim = [leg for leg in legislaturas if leg.data_fim is None]
-    if sem_fim:
-        return max(
-            sem_fim,
-            key=lambda leg: (leg.data_inicio or datetime.date.min, leg.numero),
-        )
-    return max(legislaturas, key=lambda leg: leg.numero)
 
 
 def _legislaturas_da_camara(session: SessionDep, camara_id: int) -> list[Legislatura]:
@@ -146,7 +124,7 @@ def listar_legislaturas(camara_id: int, session: SessionDep) -> list[Legislatura
         raise HTTPException(status_code=404, detail="Câmara não encontrada")
 
     legislaturas = _legislaturas_da_camara(session, camara_id)
-    atual = _legislatura_atual(legislaturas)
+    atual = legislatura_atual(legislaturas)
     atual_id = atual.id if atual else None
     return [
         LegislaturaOut(
@@ -194,7 +172,7 @@ def listar_parlamentares_indicadores(
                 status_code=404, detail="Legislatura não encontrada nesta câmara"
             )
     else:
-        legislatura = _legislatura_atual(legislaturas)
+        legislatura = legislatura_atual(legislaturas)
         if legislatura is None:
             return CursorPage(items=[], next_cursor=None, has_more=False)
 
@@ -254,6 +232,17 @@ def listar_parlamentares_indicadores(
     for p in page.items:
         prod = prod_por_parlamentar.get(p.id)
         coesao = coesao_por_parlamentar.get(p.id)
+        # Taxa de conversão = leis promulgadas / matérias propostas como autor
+        # principal (0–100). None quando não há denominador (nenhuma matéria
+        # proposta como autor principal) — evita 0/0 virar um "0%" enganoso.
+        taxa_conversao = None
+        if prod and prod.total_materias_autor_principal:
+            taxa_conversao = round(
+                prod.total_leis_promulgadas
+                * 100
+                / prod.total_materias_autor_principal,
+                2,
+            )
         items.append(
             ParlamentarIndicadoresOut(
                 parlamentar_id=p.id,
@@ -269,11 +258,18 @@ def listar_parlamentares_indicadores(
                     prod.total_materias_autor_principal if prod else None
                 ),
                 total_materias_coautor=prod.total_materias_coautor if prod else None,
+                total_leis_promulgadas=(
+                    prod.total_leis_promulgadas if prod else None
+                ),
+                taxa_conversao=taxa_conversao,
                 materias_por_tipo=prod.materias_por_tipo if prod else {},
                 total_sessoes_no_periodo=prod.total_sessoes_no_periodo if prod else None,
                 total_presencas=prod.total_presencas if prod else None,
                 total_faltas=prod.total_faltas if prod else None,
                 pct_presenca=prod.pct_presenca if prod else None,
+                pct_presenca_ordem_dia=(
+                    prod.pct_presenca_ordem_dia if prod else None
+                ),
                 pct_coesao=coesao.pct_coesao if coesao else None,
             )
         )
@@ -313,7 +309,7 @@ def distribuicao_materias(
                 status_code=404, detail="Legislatura não encontrada nesta câmara"
             )
     else:
-        legislatura = _legislatura_atual(legislaturas)
+        legislatura = legislatura_atual(legislaturas)
         if legislatura is None:
             return MateriasDistribuicaoOut(por_tema={}, por_mes=[])
 
@@ -368,3 +364,26 @@ def distribuicao_materias(
     ]
 
     return MateriasDistribuicaoOut(por_tema=por_tema, por_mes=por_mes)
+
+
+@router.get(
+    "/{camara_id}/alertas",
+    response_model=list[AlertaTetoOut],
+    summary="Alertas de conformidade constitucional da câmara",
+)
+def listar_alertas(camara_id: int, session: SessionDep) -> list[AlertaTetoConstitucional]:
+    """Alertas materializados por `recalcular_indicadores` (por ora só o teto de
+    vereadores). Lista simples: o conjunto é pequeno (um alerta por tipo). Um
+    alerta com `excedente=false` significa "verificado e conforme"; ausência de
+    qualquer alerta significa que a verificação ainda não pôde rodar (ex.:
+    população do município não sincronizada do IBGE)."""
+    if session.get(CamaraMunicipal, camara_id) is None:
+        raise HTTPException(status_code=404, detail="Câmara não encontrada")
+
+    return list(
+        session.scalars(
+            select(AlertaTetoConstitucional)
+            .where(AlertaTetoConstitucional.camara_id == camara_id)
+            .order_by(AlertaTetoConstitucional.tipo_alerta)
+        )
+    )

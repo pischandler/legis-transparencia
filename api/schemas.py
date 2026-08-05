@@ -195,6 +195,9 @@ class ProdutividadeOut(BaseModel):
     total_materias: int
     total_materias_autor_principal: int
     total_materias_coautor: int
+    # Matérias em que foi autor principal e que viraram norma jurídica; a razão
+    # com `total_materias_autor_principal` é a "taxa de conversão".
+    total_leis_promulgadas: int
     materias_por_tipo: dict[str, int]
     # `total_sessoes_no_periodo`/`total_presencas` são os nomes canônicos;
     # `sessoes_rastreadas`/`sessoes_presente` seguem iguais por compatibilidade.
@@ -204,6 +207,11 @@ class ProdutividadeOut(BaseModel):
     sessoes_rastreadas: int
     sessoes_presente: int
     pct_presenca: float | None
+    # Presença na ordem do dia (hora de votar) — medida separada da presença
+    # de sessão geral acima.
+    total_ordens_dia_no_periodo: int
+    total_presencas_ordem_dia: int
+    pct_presenca_ordem_dia: float | None
     calculado_em: datetime.datetime | None
     parlamentar: ParlamentarResumoOut | None = None
 
@@ -261,6 +269,11 @@ class ParlamentarIndicadoresOut(BaseModel):
     total_materias: int | None
     total_materias_autor_principal: int | None
     total_materias_coautor: int | None
+    # Matérias como autor principal que viraram norma jurídica, e a taxa de
+    # conversão (leis/propostas em 0–100). `taxa_conversao` é None quando não
+    # houve matéria proposta como autor principal (sem denominador).
+    total_leis_promulgadas: int | None
+    taxa_conversao: float | None
     # {tipo_de_materia: quantidade}; {} (não None) quando não há linha de
     # produtividade calculada, para o consumidor não precisar tratar dois
     # "vazios" diferentes.
@@ -269,6 +282,9 @@ class ParlamentarIndicadoresOut(BaseModel):
     total_presencas: int | None
     total_faltas: int | None
     pct_presenca: float | None
+    # % de presença na ordem do dia (hora de votar), medida à parte da presença
+    # de sessão geral acima.
+    pct_presenca_ordem_dia: float | None
     pct_coesao: float | None
 
 
@@ -284,3 +300,23 @@ class MateriasDistribuicaoOut(BaseModel):
 
     por_tema: dict[str, int]
     por_mes: list[MateriaPorMesOut]
+
+
+class AlertaTetoOut(BaseModel):
+    """Alerta de conformidade constitucional de uma câmara.
+
+    `excedente=true` indica violação (valor observado acima do limite legal);
+    `false` significa verificado e dentro do limite. Os valores brutos
+    (observado, limite, ano de referência da população) acompanham o veredito
+    para auditabilidade."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    camara_id: int
+    tipo_alerta: str
+    ano_referencia: int | None
+    valor_observado: int
+    valor_limite_legal: int
+    excedente: bool
+    calculado_em: datetime.datetime | None

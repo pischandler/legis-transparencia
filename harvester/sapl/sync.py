@@ -31,14 +31,18 @@ from sqlalchemy.orm import Session
 from db.indicators import recalcular_indicadores
 from db.models import (
     Autoria,
+    Comissao,
     FiliacaoPartidaria,
     Legislatura,
     Mandato,
     MateriaLegislativa,
+    NormaJuridica,
     Parlamentar,
     Partido,
     Presenca,
+    PresencaOrdemDia,
     SessaoPlenaria,
+    Tramitacao,
     Votacao,
     VotoNominal,
 )
@@ -50,16 +54,21 @@ CHUNK_SIZE = 1000
 
 # Número de etapas reportadas ao usuário durante `sync_camara`, uma por campo
 # de `SyncStats`, nesta ordem: parlamentares, legislaturas, partidos,
-# filiações, mandatos, matérias, autorias, sessões, backfill de legislatura
-# nas sessões, presenças, votações, votos nominais, recálculo de indicadores.
-# A ordem respeita as dependências de FK (ver docstring de `sync_camara`).
-# Votações e votos nominais são buscados dentro de uma única função
-# (`_sync_votacoes_e_votos`, por dependerem dos mesmos lookups auxiliares),
-# mas reportados como duas etapas distintas por serem conjuntos grandes o
-# bastante (9.591 votações, 43.868 votos nominais em Cascavel) para merecer
-# indicação própria de progresso. A última etapa (recálculo de indicadores)
-# só faz sentido depois de TODOS os dados sincronizados, por isso fecha a lista.
-TOTAL_SYNC_STEPS = 13
+# filiações, mandatos, matérias, autorias, comissões, tramitações, normas
+# jurídicas, sessões, backfill de legislatura nas sessões, presenças, presenças
+# de ordem do dia, votações, votos nominais, recálculo de indicadores. A ordem
+# respeita as dependências de FK (ver docstring de `sync_camara`) — comissões
+# não depende de nada além da câmara, mas roda depois de matérias/autorias por
+# convenção de agrupamento temático (matéria legislativa); tramitações e normas
+# jurídicas dependem de matérias já sincronizadas; presenças e presenças de
+# ordem do dia dependem de sessões. Votações e votos nominais são buscados
+# dentro de uma única função (`_sync_votacoes_e_votos`, por dependerem dos
+# mesmos lookups auxiliares), mas reportados como duas etapas distintas por
+# serem conjuntos grandes o bastante (9.591 votações, 43.868 votos nominais em
+# Cascavel) para merecer indicação própria de progresso. A última etapa
+# (recálculo de indicadores) só faz sentido depois de TODOS os dados
+# sincronizados, por isso fecha a lista.
+TOTAL_SYNC_STEPS = 17
 
 T = TypeVar("T")
 
@@ -152,9 +161,13 @@ class SyncStats:
     mandatos: int = 0
     materias: int = 0
     autorias: int = 0
+    comissoes: int = 0
+    tramitacoes: int = 0
+    normas: int = 0
     sessoes: int = 0
     sessoes_legislatura_backfill: int = 0
     presencas: int = 0
+    presencas_ordem_dia: int = 0
     votacoes: int = 0
     votos_nominais: int = 0
 
@@ -419,6 +432,98 @@ async def _sync_autorias(
     return _upsert(session, Autoria.__table__, rows, ["materia_id", "sapl_id_origem"])
 
 
+async def _sync_comissoes(
+    session: Session, client: SaplClient, camara_id: int
+) -> dict[int, int]:
+    tipos = await client.get_tipos_comissao()
+    comissoes = await client.get_comissoes()
+    rows = [
+        {
+            "camara_id": camara_id,
+            "sapl_id_origem": c.id,
+            "nome": c.nome,
+            "tipo": tipos.get(c.tipo) if c.tipo is not None else None,
+            "ativa": c.ativa,
+        }
+        for c in comissoes
+    ]
+    return _upsert_with_ids(
+        session, Comissao.__table__, rows, ["camara_id", "sapl_id_origem"]
+    )
+
+
+async def _sync_tramitacoes(
+    session: Session,
+    client: SaplClient,
+    materias_map: dict[int, int],
+) -> int:
+    status = await client.get_status_tramitacao()
+    unidades = await client.get_unidades_tramitacao()
+    tramitacoes = await client.get_tramitacoes()
+    rows = []
+    skipped = 0
+    for t in tramitacoes:
+        materia_id = materias_map.get(t.materia)
+        if materia_id is None:
+            skipped += 1
+            continue
+        rows.append(
+            {
+                "materia_id": materia_id,
+                "sapl_id_origem": t.id,
+                "data": t.data_tramitacao,
+                "unidade_local": (
+                    unidades.get(t.unidade_tramitacao_local)
+                    if t.unidade_tramitacao_local is not None
+                    else None
+                ),
+                "status_descricao": (
+                    status.get(t.status) if t.status is not None else None
+                ),
+            }
+        )
+    if skipped:
+        logger.warning(
+            "%d tramitações ignoradas: matéria não sincronizada", skipped
+        )
+    return _upsert(
+        session, Tramitacao.__table__, rows, ["materia_id", "sapl_id_origem"]
+    )
+
+
+async def _sync_normas(
+    session: Session,
+    client: SaplClient,
+    camara_id: int,
+    materias_map: dict[int, int],
+) -> int:
+    tipos = await client.get_tipos_norma()
+    normas = await client.get_normas_juridicas()
+    rows = [
+        {
+            "camara_id": camara_id,
+            # matéria de origem resolvida quando existe e já foi sincronizada;
+            # nula caso contrário (norma sem projeto de origem, ou matéria fora
+            # do conjunto) — a norma em si continua sendo um dado válido, e o FK
+            # nulo apenas a exclui dos cruzamentos que dependem da autoria.
+            "materia_id": (
+                materias_map.get(n.materia) if n.materia is not None else None
+            ),
+            "sapl_id_origem": n.id,
+            "tipo": tipos.get(n.tipo) if n.tipo is not None else None,
+            "numero": n.numero,
+            "ano": n.ano,
+            "data": n.data,
+            "ementa": n.ementa,
+            "url_texto_integral": n.texto_integral,
+        }
+        for n in normas
+    ]
+    return _upsert(
+        session, NormaJuridica.__table__, rows, ["camara_id", "sapl_id_origem"]
+    )
+
+
 async def _sync_sessoes(
     session: Session, client: SaplClient, camara_id: int
 ) -> dict[int, int]:
@@ -474,6 +579,41 @@ async def _sync_presencas(
     return _upsert(session, Presenca.__table__, rows, ["sessao_id", "parlamentar_id"])
 
 
+async def _sync_presencas_ordem_dia(
+    session: Session,
+    client: SaplClient,
+    sessoes_map: dict[int, int],
+    parlamentares_map: dict[int, int],
+) -> int:
+    presencas = await client.get_presencas_ordem_dia()
+    rows = []
+    skipped = 0
+    for p in presencas:
+        sessao_id = sessoes_map.get(p.sessao_plenaria)
+        parlamentar_id = parlamentares_map.get(p.parlamentar)
+        if sessao_id is None or parlamentar_id is None:
+            skipped += 1
+            continue
+        rows.append(
+            {
+                "sessao_id": sessao_id,
+                "parlamentar_id": parlamentar_id,
+                # sessao/presencaordemdia, como sessaoplenariapresenca, só lista
+                # comparecimentos — cada linha implica presença confirmada.
+                "presente": True,
+            }
+        )
+    if skipped:
+        logger.warning(
+            "%d presenças de ordem do dia ignoradas: sessão ou parlamentar não "
+            "sincronizado",
+            skipped,
+        )
+    return _upsert(
+        session, PresencaOrdemDia.__table__, rows, ["sessao_id", "parlamentar_id"]
+    )
+
+
 async def _sync_votacoes_e_votos(
     session: Session,
     client: SaplClient,
@@ -481,7 +621,7 @@ async def _sync_votacoes_e_votos(
     sessoes_map: dict[int, int],
     parlamentares_map: dict[int, int],
 ) -> tuple[dict[int, int], int]:
-    logger.info("[11/%d] Sincronizando votações...", TOTAL_SYNC_STEPS)
+    logger.info("[15/%d] Sincronizando votações...", TOTAL_SYNC_STEPS)
     resultados = await client.get_tipos_resultado_votacao()
     registros = await client.get_registros_votacao()
     votos = await client.get_votos_parlamentares()
@@ -543,7 +683,7 @@ async def _sync_votacoes_e_votos(
         session, Votacao.__table__, votacao_rows, ["sessao_id", "sapl_id_origem"]
     )
 
-    logger.info("[12/%d] Sincronizando votos nominais...", TOTAL_SYNC_STEPS)
+    logger.info("[16/%d] Sincronizando votos nominais...", TOTAL_SYNC_STEPS)
     voto_rows = []
     skipped_votos = 0
     for v in votos:
@@ -577,10 +717,12 @@ async def sync_camara(session: Session, base_url: str, camara_id: int) -> SyncSt
     A ordem respeita as dependências de chave estrangeira do schema núcleo:
     parlamentares primeiro; depois legislaturas e partidos (independentes);
     filiações (parlamentar+partido) e mandatos (parlamentar+legislatura);
-    matérias e autorias (matéria+parlamentar); sessões; o backfill de
-    `legislatura_id` nas sessões (por intervalo de datas, uma vez que
-    legislaturas e sessões já existem); e por fim presenças e votações/votos
-    nominais — que dependem dos conjuntos anteriores já estarem sincronizados.
+    matérias e autorias (matéria+parlamentar); comissões (sem dependência,
+    só a câmara), tramitações e normas jurídicas (dependem de matérias já
+    sincronizadas); sessões; o backfill de `legislatura_id` nas sessões (por
+    intervalo de datas, uma vez que legislaturas e sessões já existem); e por
+    fim presenças, presenças de ordem do dia e votações/votos nominais — que
+    dependem dos conjuntos anteriores já estarem sincronizados.
 
     Ao final de uma sincronização bem-sucedida, recalcula automaticamente os
     indicadores derivados da câmara (`db.indicators.recalcular_indicadores`) —
@@ -617,22 +759,38 @@ async def sync_camara(session: Session, base_url: str, camara_id: int) -> SyncSt
             session, client, materias_map, parlamentares_map
         )
 
-        logger.info("[8/%d] Sincronizando sessões plenárias...", TOTAL_SYNC_STEPS)
+        logger.info("[8/%d] Sincronizando comissões...", TOTAL_SYNC_STEPS)
+        comissoes_map = await _sync_comissoes(session, client, camara_id)
+
+        logger.info("[9/%d] Sincronizando tramitações...", TOTAL_SYNC_STEPS)
+        n_tramitacoes = await _sync_tramitacoes(session, client, materias_map)
+
+        logger.info("[10/%d] Sincronizando normas jurídicas...", TOTAL_SYNC_STEPS)
+        n_normas = await _sync_normas(session, client, camara_id, materias_map)
+
+        logger.info("[11/%d] Sincronizando sessões plenárias...", TOTAL_SYNC_STEPS)
         sessoes_map = await _sync_sessoes(session, client, camara_id)
 
         logger.info(
-            "[9/%d] Preenchendo legislatura das sessões (por intervalo de datas)...",
+            "[12/%d] Preenchendo legislatura das sessões (por intervalo de datas)...",
             TOTAL_SYNC_STEPS,
         )
         n_backfill = _backfill_legislatura_em_sessoes(session, camara_id)
         logger.info("%d sessões vinculadas a uma legislatura.", n_backfill)
 
-        logger.info("[10/%d] Sincronizando presenças...", TOTAL_SYNC_STEPS)
+        logger.info("[13/%d] Sincronizando presenças...", TOTAL_SYNC_STEPS)
         n_presencas = await _sync_presencas(
             session, client, sessoes_map, parlamentares_map
         )
 
-        # Etapas 11 e 12 (votações e votos nominais) são logadas dentro de
+        logger.info(
+            "[14/%d] Sincronizando presenças de ordem do dia...", TOTAL_SYNC_STEPS
+        )
+        n_presencas_od = await _sync_presencas_ordem_dia(
+            session, client, sessoes_map, parlamentares_map
+        )
+
+        # Etapas 15 e 16 (votações e votos nominais) são logadas dentro de
         # `_sync_votacoes_e_votos`, já que ambas dependem dos mesmos lookups
         # auxiliares buscados nessa função (ordens do dia, expedientes etc.).
         votacoes_map, n_votos = await _sync_votacoes_e_votos(
@@ -647,9 +805,13 @@ async def sync_camara(session: Session, base_url: str, camara_id: int) -> SyncSt
         mandatos=n_mandatos,
         materias=len(materias_map),
         autorias=n_autorias,
+        comissoes=len(comissoes_map),
+        tramitacoes=n_tramitacoes,
+        normas=n_normas,
         sessoes=len(sessoes_map),
         sessoes_legislatura_backfill=n_backfill,
         presencas=n_presencas,
+        presencas_ordem_dia=n_presencas_od,
         votacoes=len(votacoes_map),
         votos_nominais=n_votos,
     )
@@ -658,7 +820,7 @@ async def sync_camara(session: Session, base_url: str, camara_id: int) -> SyncSt
     # Última etapa: recalcula os indicadores derivados (completude,
     # produtividade, coesão partidária) com os dados recém-sincronizados, para
     # que fiquem sempre em dia sem passo manual (`db/indicators.py`).
-    logger.info("[13/%d] Recalculando indicadores derivados...", TOTAL_SYNC_STEPS)
+    logger.info("[16/%d] Recalculando indicadores derivados...", TOTAL_SYNC_STEPS)
     indicadores = recalcular_indicadores(session, camara_id)
     logger.info("Indicadores recalculados: %s", indicadores)
 
