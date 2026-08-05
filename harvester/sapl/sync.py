@@ -24,7 +24,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
-from sqlalchemy import Table, text
+from sqlalchemy import Table, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
@@ -127,6 +127,7 @@ def _upsert_with_ids(
     conflict_cols: list[str],
     *,
     return_key: str = "sapl_id_origem",
+    preserve_cols: tuple[str, ...] = (),
 ) -> dict[Any, int]:
     """Como `_upsert`, mas retorna `{<return_key>: id}` via `RETURNING`.
 
@@ -134,12 +135,21 @@ def _upsert_with_ids(
     (parlamentares, matérias, sessões, votações, legislaturas). `return_key` é a
     coluna cujo valor mapeia para o `id` gerado — por padrão `sapl_id_origem`,
     mas partidos usam `sigla` (chave natural nacional, sem `sapl_id_origem`).
+
+    `preserve_cols` fica de fora do `SET` do `ON CONFLICT`: são colunas locais,
+    que não vêm da fonte e não podem ser sobrescritas por ela. Sem isso, uma
+    coluna ausente em `rows` seria zerada a cada coleta (o `excluded` dela é
+    NULL), apagando dado que o SAPL nem conhece.
     """
     id_by_key: dict[Any, int] = {}
     if not rows:
         return id_by_key
     rows = _dedupe_by_key(rows, conflict_cols)
-    update_cols = [c.name for c in table.columns if c.name not in ("id", *conflict_cols)]
+    update_cols = [
+        c.name
+        for c in table.columns
+        if c.name not in ("id", *conflict_cols, *preserve_cols)
+    ]
     for chunk in _chunked(rows, CHUNK_SIZE):
         stmt = pg_insert(table).values(chunk)
         stmt = stmt.on_conflict_do_update(
@@ -189,9 +199,61 @@ async def _sync_parlamentares(
         }
         for p in parlamentares
     ]
-    return _upsert_with_ids(
-        session, Parlamentar.__table__, rows, ["camara_id", "sapl_id_origem"]
+    id_by_sapl = _upsert_with_ids(
+        session,
+        Parlamentar.__table__,
+        rows,
+        ["camara_id", "sapl_id_origem"],
+        # A mescla de duplicados é decisão humana gravada localmente; o SAPL não
+        # a conhece e não pode desfazê-la a cada coleta.
+        preserve_cols=("mesclado_em_parlamentar_id",),
     )
+    return _redirecionar_mesclados(session, id_by_sapl)
+
+
+def _redirecionar_mesclados(
+    session: Session, id_by_sapl: dict[int, int]
+) -> dict[int, int]:
+    """Aponta os cadastros já mesclados para o seu id canônico.
+
+    Sem isto, a mescla duraria só até a próxima sincronização: o SAPL continua
+    devolvendo o cadastro duplicado (ele não sabe que unificamos nada), o upsert
+    o reencontra por `sapl_id_origem`, e mandatos/votos/presenças novos seriam
+    gravados de novo no id absorvido — refazendo a divisão do histórico que a
+    mescla acabou de corrigir, sem nenhum sinal de erro.
+
+    Reafirma também `ativo = false` nesses cadastros, porque essa coluna *é*
+    sobrescrita pela fonte (ver `Parlamentar.ativo`).
+    """
+    if not id_by_sapl:
+        return id_by_sapl
+
+    mesclados = {
+        pid: canonico
+        for pid, canonico in session.execute(
+            select(
+                Parlamentar.id, Parlamentar.mesclado_em_parlamentar_id
+            ).where(
+                Parlamentar.id.in_(list(id_by_sapl.values())),
+                Parlamentar.mesclado_em_parlamentar_id.is_not(None),
+            )
+        ).all()
+    }
+    if not mesclados:
+        return id_by_sapl
+
+    session.execute(
+        update(Parlamentar.__table__)
+        .where(Parlamentar.__table__.c.id.in_(list(mesclados)))
+        .values(ativo=False)
+    )
+    session.commit()
+    logger.info(
+        "%d cadastro(s) mesclado(s) redirecionado(s) para o id canônico: %s",
+        len(mesclados),
+        mesclados,
+    )
+    return {sapl: mesclados.get(pid, pid) for sapl, pid in id_by_sapl.items()}
 
 
 async def _sync_legislaturas(
