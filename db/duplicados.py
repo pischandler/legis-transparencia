@@ -466,6 +466,32 @@ def aplicar_merge(
                 .values(parlamentar_id=canonico_id)
             )
 
+        # O canônico herda `ativo=True` se QUALQUER membro do grupo estava ativo.
+        #
+        # Sem isso a mescla apaga um fato verdadeiro: o canônico é escolhido por
+        # volume de atuação em plenário, o que tende a favorecer o cadastro
+        # ANTIGO (é nele que estão os votos apurados de legislaturas passadas),
+        # enquanto o cadastro recente — o que carrega `ativo=True` e o mandato
+        # em curso — costuma ser o absorvido. Observado ao vivo em Cascavel:
+        # Aldonir Cabral e Alécio Espínola ficaram `ativo=False` apesar de terem
+        # mandato até 2028, o que os sumiria de `GET /parlamentares?ativo=true`.
+        #
+        # Só promove para True; nunca rebaixa o canônico para False, porque
+        # "algum cadastro da pessoa está ativo" é evidência de que a pessoa está
+        # ativa, e o inverso não vale (um cadastro obsoleto inativo não prova
+        # que a pessoa deixou o cargo).
+        algum_ativo = session.scalar(
+            select(func.bool_or(Parlamentar.ativo)).where(
+                Parlamentar.id.in_([canonico_id, *duplicados])
+            )
+        )
+        if algum_ativo:
+            session.execute(
+                update(Parlamentar.__table__)
+                .where(Parlamentar.__table__.c.id == canonico_id)
+                .values(ativo=True)
+            )
+
         session.execute(
             update(Parlamentar.__table__)
             .where(Parlamentar.__table__.c.id.in_(duplicados))

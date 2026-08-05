@@ -451,6 +451,55 @@ class TestAplicacao:
         assert duplicado.ativo is False
         assert duplicado.mesclado_em_parlamentar_id == cenario["canonico"].id
 
+    def test_canonico_herda_ativo_do_grupo(self, cenario):
+        """Regressão: o canônico não pode sair da mescla inativo se a pessoa está ativa.
+
+        O canônico é escolhido por volume de atuação em plenário, o que favorece
+        o cadastro ANTIGO (é nele que estão os votos apurados). O cadastro
+        recente — que carrega `ativo=True` e o mandato em curso — costuma ser o
+        absorvido. Sem herdar o `ativo`, a mescla apaga um fato verdadeiro e o
+        parlamentar some de `GET /parlamentares?ativo=true`. Aconteceu de fato
+        em Cascavel com Aldonir Cabral e Alécio Espínola (mandato até 2028).
+        """
+        s = cenario["session"]
+        canonico_id = cenario["canonico"].id
+        dup_id = cenario["duplicado"].id
+        s.execute(
+            update(Parlamentar).where(Parlamentar.id == canonico_id).values(ativo=False)
+        )
+        s.execute(
+            update(Parlamentar).where(Parlamentar.id == dup_id).values(ativo=True)
+        )
+        s.commit()
+
+        aplicar_merge(s, canonico_id, [dup_id])
+
+        s.expire_all()
+        assert s.get(Parlamentar, canonico_id).ativo is True
+        assert s.get(Parlamentar, dup_id).ativo is False
+
+    def test_canonico_inativo_continua_inativo_sem_membro_ativo(self, cenario):
+        """A herança só promove: nenhum membro ativo → o canônico segue inativo.
+
+        Um cadastro obsoleto inativo não é evidência de que a pessoa deixou o
+        cargo, mas o contrário também não vale — sem ninguém ativo no grupo, não
+        há o que herdar.
+        """
+        s = cenario["session"]
+        canonico_id = cenario["canonico"].id
+        dup_id = cenario["duplicado"].id
+        s.execute(
+            update(Parlamentar)
+            .where(Parlamentar.id.in_([canonico_id, dup_id]))
+            .values(ativo=False)
+        )
+        s.commit()
+
+        aplicar_merge(s, canonico_id, [dup_id])
+
+        s.expire_all()
+        assert s.get(Parlamentar, canonico_id).ativo is False
+
     def test_mescla_e_rastreavel(self, cenario):
         """Sem a trilha não há como responder 'para onde foram os votos do id 44?'."""
         s = cenario["session"]
