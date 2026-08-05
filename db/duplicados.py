@@ -100,6 +100,14 @@ TABELAS_COM_PARLAMENTAR: tuple[TabelaComParlamentar, ...] = (
         "vinculos_parlamentar_tse_pendentes", chave_natural=("candidato_sq_candidato",)
     ),
     TabelaComParlamentar("doacoes_campanha_tse"),
+    # `socio_id` é a chave natural porque a UNIQUE é `(socio_id,
+    # parlamentar_id)` — mesma forma do vínculo TSE. Consequência desejada: se
+    # canônico e duplicado tinham sugestão para o MESMO sócio (o caso típico,
+    # já que cadastros duplicados têm o mesmo nome e portanto o mesmo score), a
+    # linha do duplicado é descartada e a do canônico prevalece. Isso também
+    # protege o índice UNIQUE parcial "um confirmado por sócio": sobra sempre
+    # no máximo uma linha por `socio_id`.
+    TabelaComParlamentar("vinculos_parlamentar_socio", chave_natural=("socio_id",)),
     TabelaComParlamentar("idx_produtividade_parlamentar", derivada=True),
     TabelaComParlamentar("idx_coesao_partidaria", derivada=True),
 )

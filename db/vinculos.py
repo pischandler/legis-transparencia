@@ -100,20 +100,27 @@ class SugestaoVinculo:
     score: float
 
 
-def _melhor_par(candidato_nome: str, parlamentar: Parlamentar) -> tuple[str, str, float]:
+def melhor_par_nome_parlamentar(
+    nome_externo: str, parlamentar: Parlamentar
+) -> tuple[str, str, float]:
     """Melhor (campo, texto, score) entre `nome_completo` e `nome_parlamentar`.
 
-    Compara contra os dois porque o TSE usa ora o nome civil, ora o nome de
-    urna — e no SAPL essa distinção cai em colunas diferentes.
+    Compara contra os dois porque a fonte externa usa ora o nome civil, ora o
+    nome de urna/apelido — e no SAPL essa distinção cai em colunas diferentes.
+
+    Público (e nomeado sem prefixo de fonte) porque não é específico do TSE: o
+    cruzamento sócio ↔ parlamentar (`db/vinculos_socio.py`) tem exatamente o
+    mesmo problema e reusa esta função, para que "como um nome externo é
+    comparado com um parlamentar" tenha uma implementação só.
     """
     candidatos = [("nome_completo", parlamentar.nome_completo)]
     if parlamentar.nome_parlamentar:
         candidatos.append(("nome_parlamentar", parlamentar.nome_parlamentar))
 
     campo, texto = candidatos[0]
-    melhor = score_nomes(candidato_nome, texto)
+    melhor = score_nomes(nome_externo, texto)
     for campo_atual, texto_atual in candidatos[1:]:
-        s = score_nomes(candidato_nome, texto_atual)
+        s = score_nomes(nome_externo, texto_atual)
         if s > melhor:
             campo, texto, melhor = campo_atual, texto_atual, s
     return campo, texto, melhor
@@ -154,7 +161,9 @@ def calcular_sugestoes(
     for sq_candidato, candidato_nome in candidatos:
         pares = []
         for parlamentar in parlamentares:
-            campo, texto, score = _melhor_par(candidato_nome, parlamentar)
+            campo, texto, score = melhor_par_nome_parlamentar(
+                candidato_nome, parlamentar
+            )
             if score >= score_minimo:
                 pares.append(
                     SugestaoVinculo(
