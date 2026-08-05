@@ -29,6 +29,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.orm import (
     DeclarativeBase,
@@ -142,6 +143,20 @@ class Partido(Base):
 
 
 class Parlamentar(Base):
+    """Parlamentar, na granularidade do **cadastro** do SAPL — não da pessoa.
+
+    A distinção importa: instâncias SAPL contêm a mesma pessoa cadastrada mais
+    de uma vez, com ids distintos e o mesmo `nome_completo` (em Cascavel,
+    "Aldonir Cabral" aparece nos ids 1 e 44). Sem tratamento, cada cadastro
+    carrega um pedaço do histórico e todo indicador por parlamentar sai
+    subestimado para os dois ids.
+
+    Unificar cadastros é decisão humana (nomes iguais também podem ser
+    homônimos reais), aplicada por `scripts/duplicados_parlamentares.py` sobre a
+    lógica de `db/duplicados.py`. O resultado fica em
+    `mesclado_em_parlamentar_id`.
+    """
+
     __tablename__ = "parlamentares"
     __table_args__ = (
         UniqueConstraint(
@@ -158,10 +173,27 @@ class Parlamentar(Base):
     nome_parlamentar: Mapped[str | None] = mapped_column(String(120))
     sexo: Mapped[str | None] = mapped_column(CHAR(1))
     email: Mapped[str | None] = mapped_column(String(150))
-    ativo: Mapped[bool | None] = mapped_column(Boolean, default=True)
+    # Espelha o "mandato em curso" do SAPL e é **reescrito a cada
+    # sincronização**. Por isso não serve como registro durável de "este
+    # cadastro foi mesclado": a mescla zera `ativo` por conveniência de
+    # listagem, mas a fonte de verdade é `mesclado_em_parlamentar_id`.
+    ativo: Mapped[bool | None] = mapped_column(Boolean, default=True, server_default=text("true"))
+    # Não-nulo ⇒ este cadastro é duplicata de outro (mesma pessoa) e já teve
+    # seus registros repontados para o id canônico. Preenchido **somente** por
+    # confirmação humana em `scripts/duplicados_parlamentares.py`, nunca pelo
+    # harvester. É o que torna a mescla auditável (para onde foram os votos
+    # deste id?) e o que permite ao harvester redirecionar dados novos na
+    # coleta seguinte, em vez de ressuscitar a duplicata.
+    mesclado_em_parlamentar_id: Mapped[int | None] = mapped_column(
+        ForeignKey("parlamentares.id"), index=True
+    )
     url_foto: Mapped[str | None] = mapped_column(Text)
 
     camara: Mapped[CamaraMunicipal] = relationship(back_populates="parlamentares")
+    mesclado_em: Mapped[Parlamentar | None] = relationship(
+        back_populates="duplicatas", remote_side=[id]
+    )
+    duplicatas: Mapped[list[Parlamentar]] = relationship(back_populates="mesclado_em")
     mandatos: Mapped[list[Mandato]] = relationship(
         back_populates="parlamentar", cascade="all, delete-orphan"
     )
