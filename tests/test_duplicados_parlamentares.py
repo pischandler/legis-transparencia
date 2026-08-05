@@ -742,3 +742,110 @@ class TestCli:
         saida = capsys.readouterr().out
         assert "Histórico de mesclas" in saida
         assert f"id={cenario['duplicado'].id}" in saida
+
+
+class TestMesclaPorIdsExplicitos:
+    """`confirmar` não depende de o par ter sido agrupado por `nome_completo`.
+
+    Caso real de Cascavel (câmara 1, ids 6 e 7): a mesma pessoa está cadastrada
+    como `nome_completo='Carlinhos Oliveira'` (id 6, inativo) e
+    `nome_completo='Carlos Luiz de Oliveira'` (id 7, ativo) — só o
+    `nome_parlamentar` bate. `detectar_duplicados` agrupa por `nome_completo` de
+    propósito (ampliar para `nome_parlamentar` arriscaria mesclar homônimos), e
+    essa decisão não muda aqui. O que este teste prova é que isso não impede a
+    curadoria manual: um humano que já identificou o par por fora ainda
+    consegue mesclá-lo passando os dois ids direto para `confirmar`/
+    `planejar_merge`/`aplicar_merge`, sem passar pelo agrupamento automático.
+    """
+
+    @pytest.fixture
+    def par_nomes_diferentes(self, db_session):
+        s = db_session
+        municipio = Municipio(codigo_ibge="9999995", nome="Nomesdiversolândia", uf="PR")
+        s.add(municipio)
+        s.flush()
+        camara = CamaraMunicipal(municipio_id=municipio.id, nome_oficial="Câmara Nomes")
+        s.add(camara)
+        s.flush()
+
+        inativo = Parlamentar(
+            camara_id=camara.id,
+            sapl_id_origem=6,
+            nome_completo="Carlinhos Oliveira",
+            nome_parlamentar="Carlinhos Oliveira",
+            ativo=False,
+        )
+        ativo = Parlamentar(
+            camara_id=camara.id,
+            sapl_id_origem=7,
+            nome_completo="Carlos Luiz de Oliveira",
+            nome_parlamentar="Carlinhos Oliveira",
+            ativo=True,
+        )
+        s.add_all([inativo, ativo])
+        s.commit()
+
+        return {"session": s, "camara": camara, "inativo": inativo, "ativo": ativo}
+
+    def test_deteccao_nao_agrupa_por_nome_parlamentar_igual(self, par_nomes_diferentes):
+        """Prova a premissa do caso: o par NÃO aparece em `detectar_duplicados`
+        porque `nome_completo` diverge, mesmo com `nome_parlamentar` idêntico."""
+        p = par_nomes_diferentes
+        grupos = detectar_duplicados(p["session"], p["camara"].id)
+        assert grupos == []
+
+    def test_planejar_aceita_ids_explicitos_com_nome_completo_diferente(
+        self, par_nomes_diferentes
+    ):
+        p = par_nomes_diferentes
+        plano = planejar_merge(p["session"], p["ativo"].id, [p["inativo"].id])
+
+        assert plano.canonico_id == p["ativo"].id
+        assert plano.duplicado_ids == [p["inativo"].id]
+        assert plano.aplicado is False
+
+    def test_aplicar_funciona_com_ids_explicitos_fora_da_deteccao(
+        self, par_nomes_diferentes
+    ):
+        p = par_nomes_diferentes
+        s = p["session"]
+        canonico_id, dup_id = p["ativo"].id, p["inativo"].id
+
+        plano = aplicar_merge(s, canonico_id, [dup_id])
+
+        assert plano.aplicado is True
+        s.expire_all()
+        canonico = s.get(Parlamentar, canonico_id)
+        duplicado = s.get(Parlamentar, dup_id)
+        assert canonico.ativo is True
+        assert duplicado.ativo is False
+        assert duplicado.mesclado_em_parlamentar_id == canonico_id
+
+    def test_cli_confirmar_mescla_par_com_nome_completo_diferente(
+        self, par_nomes_diferentes, monkeypatch, capsys
+    ):
+        """Ponta a ponta pelo CLI: exatamente o comando que um humano digitaria
+        depois de identificar o par 6/7 por fora do detector automático."""
+        import scripts.duplicados_parlamentares as modulo
+
+        monkeypatch.setattr(
+            modulo, "SessionLocal", _SessionLocalFalso(par_nomes_diferentes["session"])
+        )
+        p = par_nomes_diferentes
+
+        codigo_dry_run = modulo.main(["confirmar", str(p["ativo"].id), str(p["inativo"].id)])
+        saida_dry_run = capsys.readouterr().out
+        assert codigo_dry_run == 0
+        assert "SIMULAÇÃO (nada foi alterado)" in saida_dry_run
+        s = p["session"]
+        s.refresh(p["inativo"])
+        assert p["inativo"].mesclado_em_parlamentar_id is None, "dry-run não pode alterar nada"
+
+        codigo_aplicar = modulo.main(
+            ["confirmar", str(p["ativo"].id), str(p["inativo"].id), "--aplicar"]
+        )
+        saida_aplicar = capsys.readouterr().out
+        assert codigo_aplicar == 0
+        assert "APLICADO" in saida_aplicar
+        s.expire_all()
+        assert s.get(Parlamentar, p["inativo"].id).mesclado_em_parlamentar_id == p["ativo"].id
