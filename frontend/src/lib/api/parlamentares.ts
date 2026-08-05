@@ -74,11 +74,19 @@ const parlamentarIndicadoresSchema = z.object({
   total_materias: z.number().nullable(),
   total_materias_autor_principal: z.number().nullable(),
   total_materias_coautor: z.number().nullable(),
+  // Matérias como autor principal que viraram norma jurídica, e a taxa de
+  // conversão (leis/propostas, 0–100). taxa_conversao é null quando não há
+  // matéria proposta como autor principal (sem denominador).
+  total_leis_promulgadas: z.number().nullable(),
+  taxa_conversao: z.number().nullable(),
   materias_por_tipo: z.record(z.string(), z.number()),
   total_sessoes_no_periodo: z.number().nullable(),
   total_presencas: z.number().nullable(),
   total_faltas: z.number().nullable(),
   pct_presenca: z.number().nullable(),
+  // % de presença na ordem do dia (hora de votar), medido à parte da presença
+  // de sessão geral — pode divergir (comparecer mas sair antes da votação).
+  pct_presenca_ordem_dia: z.number().nullable(),
   pct_coesao: z.number().nullable(),
 });
 

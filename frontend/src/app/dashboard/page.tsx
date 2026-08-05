@@ -107,6 +107,14 @@ export default async function DashboardPage({ searchParams }: DashboardProps) {
     .sort((a, b) => (b.total_materias ?? 0) - (a.total_materias ?? 0))
     .map((p) => ({ id: p.parlamentar_id, nome: nomes.get(p.parlamentar_id)!, valor: p.total_materias ?? 0 }));
 
+  // Taxa de conversão: das matérias propostas como autor principal, quantas
+  // viraram norma jurídica (%). Só quem propôs ao menos uma (taxa_conversao não
+  // nula) entra — sem denominador não há taxa. Ordena desc.
+  const rankingConversao: BarItem[] = [...parlamentares]
+    .filter((p) => p.taxa_conversao !== null)
+    .sort((a, b) => (b.taxa_conversao ?? 0) - (a.taxa_conversao ?? 0))
+    .map((p) => ({ id: p.parlamentar_id, nome: nomes.get(p.parlamentar_id)!, valor: p.taxa_conversao ?? 0 }));
+
   const rankingPresenca: BarItem[] = [...parlamentares]
     .filter((p) => p.pct_presenca !== null)
     .sort((a, b) => (b.pct_presenca ?? 0) - (a.pct_presenca ?? 0))
@@ -174,6 +182,18 @@ export default async function DashboardPage({ searchParams }: DashboardProps) {
             </CardHeader>
             <CardContent>
               <HorizontalBarChart data={rankingProdutividade} seriesLabel="Matérias" color="var(--chart-1)" />
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>Taxa de conversão</CardTitle>
+              <CardDescription>
+                % das matérias propostas como autor principal que viraram norma jurídica (lei, decreto legislativo, resolução) — mede efetividade, não volume
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <HorizontalBarChart data={rankingConversao} seriesLabel="Conversão" color="var(--chart-3)" valueSuffix="%" />
             </CardContent>
           </Card>
 

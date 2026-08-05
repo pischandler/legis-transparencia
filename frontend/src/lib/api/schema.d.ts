@@ -127,6 +127,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/camaras/{camara_id}/alertas": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Alertas de conformidade constitucional da câmara
+         * @description Alertas materializados por `recalcular_indicadores` (por ora só o teto de
+         *     vereadores). Lista simples: o conjunto é pequeno (um alerta por tipo). Um
+         *     alerta com `excedente=false` significa "verificado e conforme"; ausência de
+         *     qualquer alerta significa que a verificação ainda não pôde rodar (ex.:
+         *     população do município não sincronizada do IBGE).
+         */
+        get: operations["listar_alertas_camaras__camara_id__alertas_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/parlamentares": {
         parameters: {
             query?: never;
@@ -407,6 +431,33 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /**
+         * AlertaTetoOut
+         * @description Alerta de conformidade constitucional de uma câmara.
+         *
+         *     `excedente=true` indica violação (valor observado acima do limite legal);
+         *     `false` significa verificado e dentro do limite. Os valores brutos
+         *     (observado, limite, ano de referência da população) acompanham o veredito
+         *     para auditabilidade.
+         */
+        AlertaTetoOut: {
+            /** Id */
+            id: number;
+            /** Camara Id */
+            camara_id: number;
+            /** Tipo Alerta */
+            tipo_alerta: string;
+            /** Ano Referencia */
+            ano_referencia: number | null;
+            /** Valor Observado */
+            valor_observado: number;
+            /** Valor Limite Legal */
+            valor_limite_legal: number;
+            /** Excedente */
+            excedente: boolean;
+            /** Calculado Em */
+            calculado_em: string | null;
+        };
         /** CamaraOut */
         CamaraOut: {
             /** Id */
@@ -835,6 +886,10 @@ export interface components {
             total_materias_autor_principal: number | null;
             /** Total Materias Coautor */
             total_materias_coautor: number | null;
+            /** Total Leis Promulgadas */
+            total_leis_promulgadas: number | null;
+            /** Taxa Conversao */
+            taxa_conversao: number | null;
             /** Materias Por Tipo */
             materias_por_tipo: {
                 [key: string]: number;
@@ -847,6 +902,8 @@ export interface components {
             total_faltas: number | null;
             /** Pct Presenca */
             pct_presenca: number | null;
+            /** Pct Presenca Ordem Dia */
+            pct_presenca_ordem_dia: number | null;
             /** Pct Coesao */
             pct_coesao: number | null;
         };
@@ -901,6 +958,8 @@ export interface components {
             total_materias_autor_principal: number;
             /** Total Materias Coautor */
             total_materias_coautor: number;
+            /** Total Leis Promulgadas */
+            total_leis_promulgadas: number;
             /** Materias Por Tipo */
             materias_por_tipo: {
                 [key: string]: number;
@@ -917,6 +976,12 @@ export interface components {
             sessoes_presente: number;
             /** Pct Presenca */
             pct_presenca: number | null;
+            /** Total Ordens Dia No Periodo */
+            total_ordens_dia_no_periodo: number;
+            /** Total Presencas Ordem Dia */
+            total_presencas_ordem_dia: number;
+            /** Pct Presenca Ordem Dia */
+            pct_presenca_ordem_dia: number | null;
             /** Calculado Em */
             calculado_em: string | null;
             parlamentar?: components["schemas"]["ParlamentarResumoOut"] | null;
@@ -1177,6 +1242,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MateriasDistribuicaoOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    listar_alertas_camaras__camara_id__alertas_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                camara_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AlertaTetoOut"][];
                 };
             };
             /** @description Validation Error */
