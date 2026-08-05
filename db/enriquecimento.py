@@ -15,6 +15,9 @@ confirmação humana preenche `doacoes_campanha_tse.parlamentar_id`.
 
 - `doacoes_campanha_tse` — RF07/RF08, base do indicador `vinculo_doador_contratado`.
 - `vinculos_parlamentar_tse_pendentes` — fila de revisão humana dos vínculos.
+- `empresas_cnpj` — dados cadastrais de CNPJ (Receita Federal), hoje só dos
+  doadores de campanha identificados por CNPJ em `doacoes_campanha_tse`; base
+  futura do cruzamento com fornecedores do PNCP (`vinculo_doador_contratado`).
 """
 
 from __future__ import annotations
@@ -191,3 +194,51 @@ class VinculoParlamentarTsePendente(Base):
     )
 
     parlamentar: Mapped[Parlamentar] = relationship()
+
+
+class EmpresaCnpj(Base):
+    """Dados cadastrais de CNPJ, da Receita Federal — ver `harvester/receita/`.
+
+    Hoje populada só para os CNPJs que aparecem como doador em
+    `doacoes_campanha_tse.cnpj_cpf_doador` (RF07/RF08 — o mesmo dado que embasa
+    `vinculo_doador_contratado`); a Fase 2 pode ampliar para fornecedores do
+    PNCP sem mudar este schema, só o volume de linhas.
+
+    Deliberadamente **não** tem FK para `doacoes_campanha_tse`: o vínculo é
+    lógico, por `cnpj` em claro (CNPJ não é dado pessoal — `db/privacy.py` —
+    então não há razão para hash/indireção), e permite reusar a mesma linha
+    para qualquer outra tabela que também guarde CNPJ em claro (ex.:
+    `contratos_pncp`, Fase futura), sem acoplar o schema a uma fonte específica
+    de onde o CNPJ apareceu primeiro.
+
+    `cnpj` (14 dígitos, sem máscara) é a chave natural e primária — um único
+    cadastro por empresa, upsert idempotente por essa coluna
+    (`harvester/receita/sync.py`). Os demais campos refletem o retorno já
+    tipado da fonte (ver `harvester/receita/client.py::EmpresaReceita` para os
+    nomes de campo exatos observados ao vivo na API); nenhum deles é
+    obrigatório porque a fonte pode mudar/estar incompleta para uma empresa
+    específica sem impedir o upsert do que se sabe.
+    """
+
+    __tablename__ = "empresas_cnpj"
+
+    cnpj: Mapped[str] = mapped_column(String(14), primary_key=True)
+    razao_social: Mapped[str | None] = mapped_column(String(200))
+    nome_fantasia: Mapped[str | None] = mapped_column(String(200))
+    # Código CNAE fiscal principal (`cnae_fiscal` na fonte) — número, não
+    # descrição textual, para permitir agregação/comparação; a descrição some
+    # do range de campos que a fonte devolve e não é armazenada aqui (deriva do
+    # código, tabela do IBGE, se algum dia for preciso exibi-la).
+    cnae_principal: Mapped[int | None] = mapped_column(Integer)
+    # Texto (`descricao_situacao_cadastral` na fonte: "ATIVA", "BAIXADA",
+    # "SUSPENSA"...), não o código numérico (`situacao_cadastral` na fonte é um
+    # inteiro sem tabela de-para embutida na resposta) — texto é o que um
+    # consumidor de transparência quer exibir sem tabela auxiliar.
+    situacao_cadastral: Mapped[str | None] = mapped_column(String(40))
+    data_abertura: Mapped[datetime.date | None] = mapped_column(Date)
+    # Última vez que este cadastro foi consultado/atualizado na fonte — usado
+    # por `harvester/receita/sync.py` para pular CNPJs sincronizados há menos
+    # de 30 dias e não sobrecarregar uma API pública gratuita.
+    atualizado_em: Mapped[datetime.datetime | None] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now(), index=True
+    )
