@@ -25,9 +25,21 @@ Formato **confirmado ao vivo** (não presumido) contra
   tabela de-para na própria resposta), `data_inicio_atividade`
   (str "AAAA-MM-DD", **não** "DD/MM/AAAA" como no TSE — fontes diferentes,
   formatos diferentes). A resposta completa tem dezenas de outros campos
-  (endereço, sócios/`qsa`, regime tributário...) fora do escopo do schema
-  atual (`db.enriquecimento.EmpresaCnpj`); `EmpresaReceita` abaixo usa
+  (endereço, regime tributário...) fora do escopo do schema atual
+  (`db.enriquecimento.EmpresaCnpj`); `EmpresaReceita` abaixo usa
   `extra="ignore"` para não quebrar se a fonte adicionar campos novos.
+- `qsa` (lista, pode ser `[]` — nunca `null`/chave ausente, confirmado em
+  todos os CNPJs testados, inclusive comitês financeiros de campanha sem
+  sócio e partidos políticos). Cada item confirmado ao vivo (CNPJs reais de
+  Cascavel, 2026-08-05, ex. `04008938000109`) com 14 campos; os 4 usados por
+  `db.enriquecimento.SocioEmpresa` (ver docstring lá para a lista completa e o
+  porquê de só estes 4): `nome_socio` (str), `cnpj_cpf_do_socio` (str —
+  **já mascarado pela fonte** quando é CPF de pessoa física, ex.
+  `"***106879**"`; nunca observado como CNPJ em claro nos dados reais deste
+  projeto, mas o parsing não presume o formato), `qualificacao_socio` (str,
+  ex. "Sócio-Administrador", "Sócio" — texto, não o código numérico irmão
+  `codigo_qualificacao_socio`), `data_entrada_sociedade` (str "AAAA-MM-DD",
+  mesmo formato ISO de `data_inicio_atividade`).
 - 404 com corpo `{"message": "CNPJ <cnpj formatado> não encontrado."}` para
   CNPJ inexistente (confirmado com `00000000000000`) — cadastro que não existe
   na base, não confundir com erro de formato.
@@ -93,12 +105,41 @@ class ErroConsultaCnpj(Exception):
         super().__init__(f"CNPJ {cnpj}: falha na consulta ({causa!r}).")
 
 
+class SocioReceita(BaseModel):
+    """Um item da lista `qsa` (quadro de sócios e administradores).
+
+    Só os 4 campos consumidos por `db.enriquecimento.SocioEmpresa` — ver a
+    docstring daquela classe para a lista completa dos 14 campos que a fonte
+    devolve por sócio e o porquê de só estes 4 serem armazenados.
+    `extra="ignore"` pelo mesmo motivo de `EmpresaReceita`.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    nome_socio: str
+    # Já mascarado pela fonte quando é CPF de pessoa física (ver docstring do
+    # módulo) — nunca reprocessado/desmascarado aqui.
+    documento_mascarado: str | None = Field(default=None, alias="cnpj_cpf_do_socio")
+    qualificacao: str | None = Field(default=None, alias="qualificacao_socio")
+    data_entrada: date | None = Field(default=None, alias="data_entrada_sociedade")
+
+    @field_validator("data_entrada", mode="before")
+    @classmethod
+    def _parse_data_iso(cls, v: Any) -> Any:
+        # Mesmo formato ISO de EmpresaReceita.data_abertura — ver aquele
+        # validator para o porquê de tratar string vazia como None.
+        if isinstance(v, str) and not v.strip():
+            return None
+        return v
+
+
 class EmpresaReceita(BaseModel):
     """Uma resposta (já tipada) de `GET /<cnpj>` do minha-receita.
 
-    Só os campos consumidos por `db.enriquecimento.EmpresaCnpj` — a resposta
-    real tem muitos outros (endereço, `qsa`, regime tributário...), ignorados
-    via `extra="ignore"` (ver docstring do módulo).
+    Só os campos consumidos por `db.enriquecimento.EmpresaCnpj` e
+    `db.enriquecimento.SocioEmpresa` — a resposta real tem muitos outros
+    (endereço, regime tributário...), ignorados via `extra="ignore"` (ver
+    docstring do módulo).
     """
 
     model_config = ConfigDict(extra="ignore")
@@ -111,6 +152,11 @@ class EmpresaReceita(BaseModel):
         default=None, alias="descricao_situacao_cadastral"
     )
     data_abertura: date | None = Field(default=None, alias="data_inicio_atividade")
+    # Lista vazia ([]) confirmada ao vivo para empresas sem sócio cadastrado
+    # (comitês financeiros de campanha) e para partidos políticos — nunca
+    # null/chave ausente (ver docstring do módulo), então o default `[]` aqui
+    # é só uma rede de segurança, não algo esperado de acontecer na prática.
+    qsa: list[SocioReceita] = Field(default_factory=list)
 
     @field_validator("nome_fantasia", mode="before")
     @classmethod
