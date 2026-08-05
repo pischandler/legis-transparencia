@@ -30,6 +30,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from db.duplicados import aplicar_merge
 from db.enriquecimento import (
     STATUS_CONFIRMADO,
     STATUS_PENDENTE,
@@ -38,7 +39,6 @@ from db.enriquecimento import (
     SocioEmpresa,
     VinculoParlamentarSocio,
 )
-from db.duplicados import aplicar_merge
 from db.models import CamaraMunicipal, Municipio, Parlamentar
 from db.vinculos_socio import (
     calcular_sugestoes_socio,
