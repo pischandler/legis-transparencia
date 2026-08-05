@@ -18,6 +18,9 @@ confirmação humana preenche `doacoes_campanha_tse.parlamentar_id`.
 - `empresas_cnpj` — dados cadastrais de CNPJ (Receita Federal), hoje só dos
   doadores de campanha identificados por CNPJ em `doacoes_campanha_tse`; base
   futura do cruzamento com fornecedores do PNCP (`vinculo_doador_contratado`).
+- `sancoes_ceis_cnep` — sanções (CEIS/CNEP, Portal da Transparência) das
+  mesmas empresas de `empresas_cnpj`; cross-match por CNPJ em claro contra os
+  doadores de campanha (ver `harvester/ceis_cnep/`).
 """
 
 from __future__ import annotations
@@ -280,4 +283,82 @@ class ContratoPNCP(Base):
     data_publicacao: Mapped[datetime.date | None] = mapped_column(Date)
     atualizado_em: Mapped[datetime.datetime | None] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class SancaoCeisCnep(Base):
+    """Sanção de empresa no CEIS ou no CNEP — Portal da Transparência (CGU).
+
+    CEIS = Cadastro de Empresas Inidôneas e Suspensas (sanções administrativas de
+    licitação, Lei 8.666/2021 e sucessoras). CNEP = Cadastro Nacional de Empresas
+    Punidas (sanções por atos de corrupção/lavagem contra a administração pública,
+    Lei 12.846/2013 — Lei Anticorrupção). São dois cadastros distintos que a mesma
+    API expõe com o mesmo formato de resposta; `cadastro` guarda de qual dos dois
+    a linha veio.
+
+    Fonte: `GET /api-de-dados/ceis` e `GET /api-de-dados/cnep`
+    (`https://api.portaldatransparencia.gov.br`), filtrando por `codigoSancionado`
+    (ver `harvester/ceis_cnep/client.py`). **Exige** o header `chave-api-dados`
+    (chave obtida por cadastro manual em
+    `https://api.portaldatransparencia.gov.br/`) — confirmado ao vivo batendo sem
+    chave (`HTTP 401 {"Erro na API":"Chave de API não informada!..."}`) antes de
+    escrever este módulo. Os nomes de campo abaixo vêm do OpenAPI publicado ao vivo
+    em `GET /v3/api-docs` do mesmo domínio (esse endpoint não exige chave, só os
+    de consulta exigem) — `CeisDTO`/`CnepDTO` e os DTOs aninhados
+    (`TipoSancaoDTO`, `OrgaoSancionadorDTO`, `PessoaDTO`, `CodigoDescricaoDTO`).
+    **Não foi possível**, porém, capturar uma resposta real com dados (só o
+    schema) neste ambiente — nenhuma chave de API válida estava disponível para
+    testar (ver docstring de `harvester/ceis_cnep/client.py` para o detalhe
+    completo e a ressalva sobre o formato de data, inferido dos parâmetros de
+    filtro documentados, não confirmado numa resposta real).
+
+    Chave natural de upsert: `(cadastro, id_origem)`. `id_origem` é o campo `id`
+    que a própria API atribui a CADA SANÇÃO — não ao CNPJ nem à empresa: a mesma
+    empresa pode ter várias sanções distintas (ex.: uma CEIS e duas CNEP), cada
+    uma com seu próprio `id`. `cadastro` entra na chave porque o espaço de `id`
+    de `/ceis` e `/cnep` são endpoints/bases distintos, sem garantia documentada
+    de serem disjuntos.
+
+    `cnpj` (14 dígitos, sem máscara — igual a `empresas_cnpj.cnpj`, CLAUDE.md:
+    "CNPJ normalizado... o cross-match depende disso bater") é indexado, não
+    único: uma empresa pode acumular várias sanções ao longo do tempo. O CEIS e o
+    CNEP também sancionam pessoas físicas (CPF) — essas linhas são filtradas fora
+    no harvester (`harvester/ceis_cnep/sync.py::_sancao_para_row`), porque esta
+    tabela é escopada a empresas (a tarefa é "empresas sancionadas"); um `cnpj`
+    NULL não deveria nunca chegar aqui.
+    """
+
+    __tablename__ = "sancoes_ceis_cnep"
+    __table_args__ = (
+        UniqueConstraint("cadastro", "id_origem", name="uq_sancoes_ceis_cnep_origem"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    # 'CEIS' ou 'CNEP' — ver docstring da classe. Parte da chave natural.
+    cadastro: Mapped[str] = mapped_column(String(4))
+    # Campo `id` da API para ESTA sanção — parte da chave natural junto com
+    # `cadastro` (ver docstring da classe).
+    id_origem: Mapped[int] = mapped_column(BigInteger)
+
+    cnpj: Mapped[str] = mapped_column(String(14), index=True)
+    # `pessoa.razaoSocialReceita` na fonte (cadastro atual da Receita), com
+    # fallback para `sancionado.nome` (nome como registrado no próprio processo
+    # sancionador) quando o primeiro vier vazio — ver `_sancao_para_row`.
+    razao_social: Mapped[str | None] = mapped_column(String(200))
+    # `tipoSancao.descricaoResumida` na fonte — categórica e curta (ex.
+    # "Suspensão temporária de participação em licitação"); a fonte também tem
+    # `descricaoPortal` (texto mais longo/redundante), não guardado aqui.
+    tipo_sancao: Mapped[str | None] = mapped_column(String(200))
+    # `orgaoSancionador.nome` na fonte.
+    orgao_sancionador: Mapped[str | None] = mapped_column(String(200))
+    data_inicio: Mapped[datetime.date | None] = mapped_column(Date)
+    data_fim: Mapped[datetime.date | None] = mapped_column(Date)
+    # `fundamentacao` na fonte é uma LISTA de {codigo, descricao} — uma sanção
+    # pode ter mais de um dispositivo legal como base. Concatenados aqui em texto
+    # único ("codigo - descricao; codigo - descricao"); granularidade por código
+    # individual não é necessária para o cross-match/indicador desta tabela.
+    fundamentacao_legal: Mapped[str | None] = mapped_column(Text)
+
+    atualizado_em: Mapped[datetime.datetime | None] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now(), index=True
     )
