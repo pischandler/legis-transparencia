@@ -7,12 +7,14 @@ from sqlalchemy.orm import contains_eager
 from api.deps import SessionDep
 from api.pagination import CursorPage, CursorParamsDep, SortKey, keyset_paginate
 from api.schemas import (
+    DoacaoCampanhaOut,
     FiliacaoOut,
     MandatoOut,
     MateriaOut,
     ParlamentarOut,
     VotoHistoricoOut,
 )
+from db.enriquecimento import DoacaoCampanhaTse
 from db.models import (
     Autoria,
     FiliacaoPartidaria,
@@ -50,6 +52,11 @@ _SORT_MANDATOS = [
 _SORT_FILIACOES = [
     SortKey(FiliacaoPartidaria.data, "desc", "date"),
     SortKey(FiliacaoPartidaria.id, "desc", "int"),
+]
+
+_SORT_DOACOES = [
+    SortKey(DoacaoCampanhaTse.valor, "desc", "decimal"),
+    SortKey(DoacaoCampanhaTse.id, "desc", "int"),
 ]
 
 
@@ -180,3 +187,31 @@ def filiacoes_parlamentar(
         .options(contains_eager(FiliacaoPartidaria.partido))
     )
     return keyset_paginate(session, stmt, _SORT_FILIACOES, params)
+
+
+@router.get(
+    "/{parlamentar_id}/doacoes",
+    response_model=CursorPage[DoacaoCampanhaOut],
+    summary="Doações de campanha (TSE) do parlamentar, maiores primeiro (paginação por cursor)",
+)
+def doacoes_parlamentar(
+    parlamentar_id: int, params: CursorParamsDep, session: SessionDep
+) -> CursorPage[DoacaoCampanhaOut]:
+    """Doações de campanha atribuídas a este parlamentar.
+
+    **Só retorna doações de vínculos confirmados por revisão humana.** TSE e
+    SAPL não compartilham identificador, e o schema não guarda CPF de
+    parlamentar, então a ligação é por nome — probabilística. O filtro
+    `parlamentar_id == :id` é suficiente para garantir isso: essa coluna em
+    `doacoes_campanha_tse` só é preenchida por `db.vinculos.confirmar_vinculo`,
+    nunca pelo harvester nem pelo cálculo de similaridade. Sugestões
+    `pendente`/`rejeitado` são invisíveis aqui por construção, não por um
+    filtro adicional que alguém possa esquecer de aplicar.
+    """
+    if session.get(Parlamentar, parlamentar_id) is None:
+        raise HTTPException(status_code=404, detail="Parlamentar não encontrado")
+
+    stmt = select(DoacaoCampanhaTse).where(
+        DoacaoCampanhaTse.parlamentar_id == parlamentar_id
+    )
+    return keyset_paginate(session, stmt, _SORT_DOACOES, params)

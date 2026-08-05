@@ -320,3 +320,31 @@ class AlertaTetoOut(BaseModel):
     valor_limite_legal: int
     excedente: bool
     calculado_em: datetime.datetime | None
+
+
+class DoacaoCampanhaOut(BaseModel):
+    """Doação de campanha (TSE) atribuída a um parlamentar.
+
+    Só existe resposta para doações cujo vínculo candidato-TSE ↔ parlamentar
+    foi **confirmado por revisão humana** — a rota filtra por
+    `parlamentar_id IS NOT NULL`, e essa coluna só é preenchida na confirmação
+    (ver `db/vinculos.py`). Sugestões pendentes/rejeitadas nunca aparecem aqui.
+
+    `cnpj_cpf_doador` é o CNPJ em claro quando o doador é pessoa jurídica; para
+    pessoa física é um hash SHA-256 (irreversível) — `tipo_documento_doador`
+    diz qual dos dois é, e é NULL quando o próprio TSE não identifica o doador.
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    parlamentar_id: int | None
+    ano_eleicao: int
+    candidato_nome: str
+    cargo: str
+    cnpj_cpf_doador: str | None
+    tipo_documento_doador: str | None
+    nome_doador: str | None
+    valor: float
+    data_doacao: datetime.date | None
+    descricao_receita: str | None

@@ -6,3 +6,8 @@ __pycache__/
 node_modules/
 frontend/.next/
 *.log
+
+# Datasets nacionais baixados/cacheados por harvesters (ex.: ZIP de prestação
+# de contas do TSE, ~1,1GB) — reusáveis localmente entre execuções/câmaras,
+# mas grandes demais e recriáveis via `make sync-tse`, não pertencem ao git.
+data/

@@ -1,7 +1,8 @@
 .PHONY: help install install-backend install-frontend \
         docker-up docker-down \
         db-upgrade db-reset \
-        backend frontend seed sync-sapl \
+        backend frontend seed sync-sapl sync-tse \
+        vinculos-gerar vinculos-listar \
         lint typecheck check \
         clean
 
@@ -12,6 +13,12 @@ VENV := .venv/bin
 # Overridáveis via linha de comando, ex.: make sync-sapl CAMARA_ID=2
 CAMARA_ID ?= 1
 SAPL_BASE_URL ?= https://sapl.cascavel.pr.leg.br
+
+# Overridáveis via linha de comando, ex.: make sync-tse TSE_MUNICIPIO="Ponta Grossa"
+TSE_ANO ?= 2024
+TSE_UF ?= PR
+TSE_CARGO ?= Vereador
+TSE_MUNICIPIO ?= Cascavel
 
 NVM_SH := $(HOME)/.nvm/nvm.sh
 # Ativa frontend/.nvmrc no mesmo shell do pnpm (sem subshell — parênteses descartam
@@ -37,6 +44,15 @@ help:
 	@echo "                      bate num servidor real de terceiros — não rode à toa nem repetidamente."
 	@echo "                      Câmara precisa já existir; use CAMARA_ID=N ou adicione --bootstrap ao comando"
 	@echo "                      (ver 'python -m scripts.sync_camara --help') para criar a de Cascavel."
+	@echo "  make sync-tse       Baixa/cacheia e sincroniza doações de campanha do TSE (TSE_ANO=$(TSE_ANO),"
+	@echo "                      TSE_UF=$(TSE_UF), TSE_CARGO=$(TSE_CARGO), TSE_MUNICIPIO=$(TSE_MUNICIPIO))."
+	@echo "                      ZIP nacional (~1,1GB) cacheado em data/tse/ — baixado uma vez, refiltrado"
+	@echo "                      pra outras câmaras (ver 'python -m scripts.sync_tse_doacoes --help')."
+	@echo "  make vinculos-gerar Sugere vínculos candidato-TSE <-> parlamentar por similaridade de nome"
+	@echo "                      (CAMARA_ID=$(CAMARA_ID), TSE_ANO=$(TSE_ANO)). NÃO vincula nada sozinho:"
+	@echo "                      grava sugestões como 'pendente' para revisão manual."
+	@echo "  make vinculos-listar Mostra a fila de revisão lado a lado. Confirmar/rejeitar é por id:"
+	@echo "                      python -m scripts.vinculos_tse confirmar <id> --revisor \"seu-nome\""
 	@echo "  make lint           Roda o ruff no backend"
 	@echo "  make typecheck      Roda o typecheck do frontend (tsc --noEmit)"
 	@echo "  make check          Roda lint (backend) + typecheck (frontend)"
@@ -78,6 +94,15 @@ seed: db-upgrade
 
 sync-sapl: db-upgrade
 	$(VENV)/python -m scripts.sync_camara --camara-id $(CAMARA_ID) --base-url $(SAPL_BASE_URL)
+
+sync-tse: db-upgrade
+	$(VENV)/python -m scripts.sync_tse_doacoes --ano $(TSE_ANO) --uf $(TSE_UF) --cargo "$(TSE_CARGO)" --municipio "$(TSE_MUNICIPIO)"
+
+vinculos-gerar: db-upgrade
+	$(VENV)/python -m scripts.vinculos_tse gerar --camara-id $(CAMARA_ID) --ano $(TSE_ANO)
+
+vinculos-listar:
+	$(VENV)/python -m scripts.vinculos_tse listar
 
 lint:
 	$(VENV)/ruff check .
