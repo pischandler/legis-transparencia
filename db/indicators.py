@@ -18,14 +18,18 @@ em SQL declarativo, não em pandas, também conforme a convenção do projeto.
 from __future__ import annotations
 
 import datetime
+import logging
 from collections import defaultdict
 from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import (
+    Boolean,
     ForeignKey,
     Integer,
     Numeric,
+    SmallInteger,
+    String,
     Table,
     Text,
     UniqueConstraint,
@@ -38,11 +42,19 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
 
 from db.models import Base, CamaraMunicipal, Legislatura, Parlamentar, Partido
+from db.regras_constitucionais import teto_vereadores
+
+logger = logging.getLogger(__name__)
 
 # Um partido precisa de ao menos este número de votos registrados numa votação
 # para que exista "maioria partidária" com significado — um partido de um único
 # membro seria trivialmente 100% coeso e distorceria o indicador.
 MIN_MEMBROS_PARTIDO = 2
+
+# Tipos de alerta de `alerta_teto_constitucional`. Por ora só o teto de
+# vereadores (art. 29, IV); o limite de gasto do art. 29-A depende de dado de
+# despesa da câmara que ainda não coletamos (ver db/regras_constitucionais.py).
+ALERTA_TETO_VEREADORES = "teto_vereadores"
 
 
 # ---------------------------------------------------------------------------
@@ -104,6 +116,12 @@ class IdxProdutividadeParlamentar(Base):
     # contadas separadamente — a soma é `total_materias`.
     total_materias_autor_principal: Mapped[int] = mapped_column(Integer, default=0)
     total_materias_coautor: Mapped[int] = mapped_column(Integer, default=0)
+    # Quantas das matérias em que foi autor principal viraram norma jurídica
+    # (lei, decreto legislativo, resolução...) na legislatura. Convive com
+    # `total_materias_autor_principal`: um mede volume proposto, o outro mede o
+    # que efetivamente foi promulgado. A razão entre eles é a "taxa de conversão"
+    # exibida no perfil do parlamentar. Sempre <= total_materias_autor_principal.
+    total_leis_promulgadas: Mapped[int] = mapped_column(Integer, default=0)
     # {tipo_de_materia: quantidade} — matérias propostas por tipo (auditável)
     materias_por_tipo: Mapped[dict[str, int]] = mapped_column(
         JSONB, default=dict, server_default=text("'{}'::jsonb")
@@ -117,6 +135,12 @@ class IdxProdutividadeParlamentar(Base):
     total_presencas: Mapped[int] = mapped_column(Integer, default=0)
     total_faltas: Mapped[int] = mapped_column(Integer, default=0)
     pct_presenca: Mapped[float | None] = mapped_column(Numeric(5, 2))
+    # Presença na ORDEM DO DIA (hora de votar) — medida separada de pct_presenca
+    # (sessão inteira). Denominador próprio: sessões com registro de presença de
+    # ordem do dia no período do mandato. Ver `calcular_produtividade`.
+    total_ordens_dia_no_periodo: Mapped[int] = mapped_column(Integer, default=0)
+    total_presencas_ordem_dia: Mapped[int] = mapped_column(Integer, default=0)
+    pct_presenca_ordem_dia: Mapped[float | None] = mapped_column(Numeric(5, 2))
     calculado_em: Mapped[datetime.datetime | None] = mapped_column(
         server_default=func.now()
     )
@@ -164,6 +188,44 @@ class IdxCoesaoPartidaria(Base):
     partido: Mapped[Partido | None] = relationship()
 
 
+class AlertaTetoConstitucional(Base):
+    """Alerta de conformidade constitucional por câmara (Seção 8.4 do relatório).
+
+    Hoje cobre apenas o teto de vereadores (art. 29, IV, CF / EC 58/2009):
+    número de vereadores titulares em exercício vs. o máximo legal para a
+    faixa de população do município.
+
+    Cada recálculo materializa uma linha por (câmara, tipo_alerta) — não só
+    quando há violação: `excedente` distingue "verificado e dentro do limite"
+    de "verificado e acima". Guardar a verificação mesmo quando conforme é
+    exigência de auditabilidade (CLAUDE.md: todo indicador referencia os
+    valores que o originaram, nunca só o veredito). Consumidores que só querem
+    violações filtram por `excedente = true`.
+    """
+
+    __tablename__ = "alerta_teto_constitucional"
+    __table_args__ = (
+        UniqueConstraint("camara_id", "tipo_alerta", name="uq_alerta_teto_camara_tipo"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    camara_id: Mapped[int] = mapped_column(
+        ForeignKey("camaras_municipais.id"), index=True
+    )
+    tipo_alerta: Mapped[str] = mapped_column(String(40))
+    # Ano da estimativa populacional que baseou a comparação (fonte do limite
+    # legal), não necessariamente o ano corrente.
+    ano_referencia: Mapped[int | None] = mapped_column(SmallInteger)
+    valor_observado: Mapped[int] = mapped_column(Integer)
+    valor_limite_legal: Mapped[int] = mapped_column(Integer)
+    excedente: Mapped[bool] = mapped_column(Boolean)
+    calculado_em: Mapped[datetime.datetime | None] = mapped_column(
+        server_default=func.now()
+    )
+
+    camara: Mapped[CamaraMunicipal] = relationship()
+
+
 # ---------------------------------------------------------------------------
 # Utilidades
 # ---------------------------------------------------------------------------
@@ -174,6 +236,35 @@ def _pct(part: int, whole: int) -> Decimal | None:
     if not whole:
         return None
     return (Decimal(part) * 100 / Decimal(whole)).quantize(Decimal("0.01"))
+
+
+def legislatura_atual(legislaturas: list[Legislatura]) -> Legislatura | None:
+    """A legislatura "atual" de um conjunto: a que contém a data de hoje ou, na
+    falta dessa, a mais recente sem `data_fim`; por fim, a de maior número.
+
+    Recebe a lista já carregada (evita nova consulta) para computar essa
+    propriedade cross-row com o conjunto inteiro. Fonte única desta definição —
+    reusada pela API (`api/routers/camaras.py`).
+    """
+    if not legislaturas:
+        return None
+    hoje = datetime.datetime.now(tz=datetime.UTC).date()
+    contendo = [
+        leg
+        for leg in legislaturas
+        if leg.data_inicio is not None
+        and leg.data_inicio <= hoje
+        and (leg.data_fim is None or leg.data_fim >= hoje)
+    ]
+    if contendo:
+        return max(contendo, key=lambda leg: (leg.data_inicio, leg.numero))
+    sem_fim = [leg for leg in legislaturas if leg.data_fim is None]
+    if sem_fim:
+        return max(
+            sem_fim,
+            key=lambda leg: (leg.data_inicio or datetime.date.min, leg.numero),
+        )
+    return max(legislaturas, key=lambda leg: leg.numero)
 
 
 def _upsert(
@@ -298,6 +389,78 @@ def calcular_completude(session: Session, camara_id: int) -> IdxCompletudeCamara
 # ---------------------------------------------------------------------------
 
 
+# Tabelas de presença aceitas por `_presenca_por_parlamentar`. Restringe o nome
+# de tabela interpolado no SQL a um conjunto fechado (as duas tabelas de
+# presença do schema), fechando qualquer possibilidade de injeção pelo f-string.
+_TABELAS_PRESENCA = {"presencas", "presencas_ordem_dia"}
+
+
+def _presenca_por_parlamentar(
+    session: Session, params: dict[str, Any], tabela: str
+) -> tuple[dict[int, int], dict[int, int]]:
+    """Sessões rastreáveis e presenças por parlamentar, escopadas por legislatura.
+
+    Genérico sobre a tabela de presença (`presencas` = sessão inteira,
+    `presencas_ordem_dia` = ordem do dia): a lógica de escopo é idêntica, só
+    muda a fonte. Retorna `(rastreadas_por_parlamentar, presente_por_parlamentar)`.
+
+    Para cada parlamentar com mandato na legislatura (`params['leg_id']`), conta
+    as sessões daquela legislatura que (a) caem no período de exercício do
+    mandato — `data_inicio_mandato`/`data_fim_mandato` quando informados, senão
+    o intervalo da legislatura — e (b) têm ao menos um registro na tabela de
+    presença dada (sessões cuja presença nunca foi digitada não viram falta
+    fantasma). `presente` conta aquelas em que o parlamentar consta presente.
+    """
+    if tabela not in _TABELAS_PRESENCA:
+        raise ValueError(f"tabela de presença não suportada: {tabela!r}")
+
+    rastreadas: dict[int, int] = {}
+    presente: dict[int, int] = {}
+    for parlamentar_id, n_rastreadas, n_presente in session.execute(
+        text(
+            f"""
+            WITH mandato_periodos AS (
+                SELECT m.parlamentar_id,
+                       COALESCE(m.data_inicio_mandato, l.data_inicio) AS inicio,
+                       COALESCE(m.data_fim_mandato, l.data_fim, CURRENT_DATE) AS fim
+                FROM mandatos m
+                JOIN legislaturas l ON l.id = m.legislatura_id
+                JOIN parlamentares p
+                       ON p.id = m.parlamentar_id AND p.camara_id = :camara_id
+                WHERE m.legislatura_id = :leg_id
+                  AND COALESCE(m.data_inicio_mandato, l.data_inicio) IS NOT NULL
+            ),
+            sessoes_rastreaveis AS (
+                SELECT DISTINCT s.id, s.data
+                FROM sessoes_plenarias s
+                JOIN {tabela} pr ON pr.sessao_id = s.id
+                WHERE s.camara_id = :camara_id
+                  AND s.legislatura_id = :leg_id
+                  AND s.data IS NOT NULL
+            ),
+            sessoes_do_mandato AS (
+                SELECT DISTINCT mp.parlamentar_id, sr.id AS sessao_id
+                FROM mandato_periodos mp
+                JOIN sessoes_rastreaveis sr ON sr.data BETWEEN mp.inicio AND mp.fim
+            )
+            SELECT mp.parlamentar_id,
+                   count(sdm.sessao_id) AS sessoes_rastreadas,
+                   count(*) FILTER (WHERE pr.presente) AS sessoes_presente
+            FROM mandato_periodos mp
+            LEFT JOIN sessoes_do_mandato sdm ON sdm.parlamentar_id = mp.parlamentar_id
+            LEFT JOIN {tabela} pr
+                   ON pr.sessao_id = sdm.sessao_id
+                  AND pr.parlamentar_id = mp.parlamentar_id
+            GROUP BY mp.parlamentar_id
+            """
+        ),
+        params,
+    ):
+        rastreadas[parlamentar_id] = n_rastreadas
+        presente[parlamentar_id] = n_presente
+    return rastreadas, presente
+
+
 def calcular_produtividade(
     session: Session, camara_id: int, legislatura: Legislatura
 ) -> int:
@@ -315,11 +478,21 @@ def calcular_produtividade(
       (`tipo_participacao` 'autor' e 'coautor') de matérias cuja
       `data_apresentacao` cai no intervalo da legislatura; `total_materias` é a
       soma das duas.
+    - `total_leis_promulgadas`: quantas das matérias em que foi autor principal
+      (mesmo escopo temporal) resultaram em norma jurídica. Mede efetividade
+      (o que virou lei), não volume; a razão com `total_materias_autor_principal`
+      é a "taxa de conversão".
     - `total_presencas` / `total_faltas`: presenças confirmadas e ausências,
       sobre `total_sessoes_no_periodo` = sessões daquela legislatura dentro do
       período de exercício do parlamentar E com algum registro de presença (de
       qualquer parlamentar — exclui sessões cuja presença nunca foi digitada,
       para não virarem "falta" fantasma). Presenças + faltas = total.
+    - `total_presencas_ordem_dia` sobre `total_ordens_dia_no_periodo`
+      (`pct_presenca_ordem_dia`): a mesma medida, mas para a presença na ordem
+      do dia (a hora de votar), com denominador próprio — sessões com registro
+      de presença de ordem do dia no período. Medida separada de `pct_presenca`,
+      porque "esteve na sessão" e "esteve na hora de votar" são coisas
+      diferentes; um parlamentar pode comparecer e sair antes da votação.
 
     O período de exercício usa `mandatos.data_inicio_mandato`/`data_fim_mandato`
     quando o SAPL os informa (mais preciso — cobre suplentes que só assumiram
@@ -339,52 +512,18 @@ def calcular_produtividade(
     params = {"camara_id": camara_id, "leg_id": leg_id}
 
     # presenças/faltas por parlamentar, dentro desta legislatura e do período
-    # de exercício de cada um. Só entram parlamentares com mandato nesta
-    # legislatura (JOIN mandatos por leg_id).
-    presencas: dict[int, int] = {}
-    rastreadas_por_parlamentar: dict[int, int] = {}
-    for parlamentar_id, rastreadas, presente in session.execute(
-        text(
-            """
-            WITH mandato_periodos AS (
-                SELECT m.parlamentar_id,
-                       COALESCE(m.data_inicio_mandato, l.data_inicio) AS inicio,
-                       COALESCE(m.data_fim_mandato, l.data_fim, CURRENT_DATE) AS fim
-                FROM mandatos m
-                JOIN legislaturas l ON l.id = m.legislatura_id
-                JOIN parlamentares p
-                       ON p.id = m.parlamentar_id AND p.camara_id = :camara_id
-                WHERE m.legislatura_id = :leg_id
-                  AND COALESCE(m.data_inicio_mandato, l.data_inicio) IS NOT NULL
-            ),
-            sessoes_rastreaveis AS (
-                SELECT DISTINCT s.id, s.data
-                FROM sessoes_plenarias s
-                JOIN presencas pr ON pr.sessao_id = s.id
-                WHERE s.camara_id = :camara_id
-                  AND s.legislatura_id = :leg_id
-                  AND s.data IS NOT NULL
-            ),
-            sessoes_do_mandato AS (
-                SELECT DISTINCT mp.parlamentar_id, sr.id AS sessao_id
-                FROM mandato_periodos mp
-                JOIN sessoes_rastreaveis sr ON sr.data BETWEEN mp.inicio AND mp.fim
-            )
-            SELECT mp.parlamentar_id,
-                   count(sdm.sessao_id) AS sessoes_rastreadas,
-                   count(*) FILTER (WHERE pr.presente) AS sessoes_presente
-            FROM mandato_periodos mp
-            LEFT JOIN sessoes_do_mandato sdm ON sdm.parlamentar_id = mp.parlamentar_id
-            LEFT JOIN presencas pr
-                   ON pr.sessao_id = sdm.sessao_id
-                  AND pr.parlamentar_id = mp.parlamentar_id
-            GROUP BY mp.parlamentar_id
-            """
-        ),
-        params,
-    ):
-        rastreadas_por_parlamentar[parlamentar_id] = rastreadas
-        presencas[parlamentar_id] = presente
+    # de exercício de cada um. Duas medidas paralelas e independentes: presença
+    # na sessão inteira (`presencas`) e presença especificamente na ordem do dia
+    # (`presencas_ordem_dia`, a hora de votar). Cada uma usa seu próprio conjunto
+    # de sessões rastreáveis — uma sessão só entra no denominador de uma medida
+    # se tiver ao menos um registro daquela presença (senão viraria falta
+    # fantasma). Só entram parlamentares com mandato nesta legislatura.
+    rastreadas_por_parlamentar, presencas = _presenca_por_parlamentar(
+        session, params, "presencas"
+    )
+    rastreadas_od_por_parlamentar, presencas_od = _presenca_por_parlamentar(
+        session, params, "presencas_ordem_dia"
+    )
 
     # autorias (autor principal x coautor) e matérias por tipo, de matérias
     # apresentadas dentro do intervalo da legislatura.
@@ -419,10 +558,45 @@ def calcular_produtividade(
             tipos[parlamentar_id].get(tipo_materia, 0) + cnt
         )
 
+    # leis/normas promulgadas: matérias em que o parlamentar foi AUTOR PRINCIPAL
+    # (mesmo escopo temporal de `autor_principal` acima — data_apresentacao dentro
+    # da legislatura) que resultaram em ao menos uma norma jurídica. Conta normas
+    # distintas; como norma→matéria é, na prática, 1:1 no SAPL, isso equivale ao
+    # número de matérias do parlamentar que viraram lei, mantendo a razão
+    # leis/propostas <= 1. Só autor principal, para casar com o denominador da
+    # taxa de conversão (`total_materias_autor_principal`).
+    leis_promulgadas: dict[int, int] = defaultdict(int)
+    for parlamentar_id, cnt in session.execute(
+        text(
+            """
+            SELECT a.parlamentar_id, count(DISTINCT n.id)
+            FROM autorias a
+            JOIN parlamentares p ON p.id = a.parlamentar_id AND p.camara_id = :camara_id
+            JOIN materias_legislativas m ON m.id = a.materia_id
+            JOIN normas_juridicas n ON n.materia_id = m.id
+            JOIN legislaturas l ON l.id = :leg_id
+            WHERE a.tipo_participacao = 'autor'
+              AND m.data_apresentacao IS NOT NULL
+              AND l.data_inicio IS NOT NULL
+              AND m.data_apresentacao
+                    BETWEEN l.data_inicio AND COALESCE(l.data_fim, CURRENT_DATE)
+            GROUP BY a.parlamentar_id
+            """
+        ),
+        params,
+    ):
+        leis_promulgadas[parlamentar_id] = cnt
+
     rows = []
     for parlamentar_id, rastreadas in rastreadas_por_parlamentar.items():
         presente = presencas.get(parlamentar_id, 0)
         faltas = rastreadas - presente
+        # presença na ordem do dia — denominador próprio (sessões com registro
+        # de presença de ordem do dia no período do mandato), independente do da
+        # presença geral. Nulo quando não há nenhuma sessão rastreável de ordem
+        # do dia para o parlamentar (dado ausente, não 0%).
+        rastreadas_od = rastreadas_od_por_parlamentar.get(parlamentar_id, 0)
+        presente_od = presencas_od.get(parlamentar_id, 0)
         n_autor = autor_principal.get(parlamentar_id, 0)
         n_coautor = coautor.get(parlamentar_id, 0)
         rows.append(
@@ -433,6 +607,7 @@ def calcular_produtividade(
                 "total_materias": n_autor + n_coautor,
                 "total_materias_autor_principal": n_autor,
                 "total_materias_coautor": n_coautor,
+                "total_leis_promulgadas": leis_promulgadas.get(parlamentar_id, 0),
                 "materias_por_tipo": tipos.get(parlamentar_id, {}),
                 "sessoes_rastreadas": rastreadas,
                 "sessoes_presente": presente,
@@ -440,6 +615,9 @@ def calcular_produtividade(
                 "total_presencas": presente,
                 "total_faltas": faltas,
                 "pct_presenca": _pct(presente, rastreadas),
+                "total_ordens_dia_no_periodo": rastreadas_od,
+                "total_presencas_ordem_dia": presente_od,
+                "pct_presenca_ordem_dia": _pct(presente_od, rastreadas_od),
             }
         )
     return _upsert(
@@ -585,12 +763,100 @@ def calcular_coesao(session: Session, camara_id: int, legislatura_id: int) -> in
     )
 
 
+# ---------------------------------------------------------------------------
+# (4) Alerta de teto constitucional de vereadores
+# ---------------------------------------------------------------------------
+
+
+def calcular_alerta_teto(
+    session: Session, camara_id: int, legislatura: Legislatura
+) -> int:
+    """Verifica o teto de vereadores (art. 29, IV, CF) para a legislatura atual.
+
+    Conta os vereadores **titulares** com mandato na `legislatura` e compara com
+    o máximo legal para a faixa de população do município (EC 58/2009). Grava o
+    resultado em `alerta_teto_constitucional` — sempre que a verificação é
+    possível, com `excedente` indicando se passou do limite (ver a docstring do
+    modelo sobre por que registrar também os casos conformes).
+
+    Requer `municipios.populacao_estimada` preenchido (via harvester do IBGE);
+    sem população conhecida a verificação não é feita (dado ausente, não uma
+    câmara "sem alerta"). Retorna o número de linhas materializadas (0 ou 1).
+    """
+    pop_row = session.execute(
+        text(
+            """
+            SELECT mu.populacao_estimada, mu.ano_populacao
+            FROM camaras_municipais c
+            JOIN municipios mu ON mu.id = c.municipio_id
+            WHERE c.id = :camara_id
+            """
+        ),
+        {"camara_id": camara_id},
+    ).one_or_none()
+
+    if pop_row is None or pop_row[0] is None:
+        logger.info(
+            "Teto de vereadores não avaliado para câmara %s: população do "
+            "município ausente (rodar harvester do IBGE antes).",
+            camara_id,
+        )
+        return 0
+
+    populacao, ano = pop_row
+    limite = teto_vereadores(populacao)
+
+    observado = (
+        session.scalar(
+            text(
+                """
+                SELECT count(DISTINCT m.parlamentar_id)
+                FROM mandatos m
+                JOIN parlamentares p
+                       ON p.id = m.parlamentar_id AND p.camara_id = :camara_id
+                WHERE m.legislatura_id = :leg_id AND m.condicao = 'titular'
+                """
+            ),
+            {"camara_id": camara_id, "leg_id": legislatura.id},
+        )
+        or 0
+    )
+
+    excedente = observado > limite
+    if excedente:
+        logger.warning(
+            "Câmara %s excede o teto de vereadores: %d titulares > %d (pop. %d, %s)",
+            camara_id,
+            observado,
+            limite,
+            populacao,
+            ano,
+        )
+
+    return _upsert(
+        session,
+        AlertaTetoConstitucional.__table__,
+        [
+            {
+                "camara_id": camara_id,
+                "tipo_alerta": ALERTA_TETO_VEREADORES,
+                "ano_referencia": ano,
+                "valor_observado": observado,
+                "valor_limite_legal": limite,
+                "excedente": excedente,
+            }
+        ],
+        ["camara_id", "tipo_alerta"],
+    )
+
+
 def recalcular_indicadores(session: Session, camara_id: int) -> dict[str, int]:
     """Recalcula os indicadores de uma câmara.
 
     Completude é câmara-inteira (uma linha). Produtividade e coesão são
     recalculadas **por legislatura**: itera cada legislatura da câmara e
-    materializa uma linha por parlamentar em exercício naquela legislatura.
+    materializa uma linha por parlamentar em exercício naquela legislatura. O
+    alerta de teto constitucional é avaliado uma vez, sobre a legislatura atual.
     Retorna contagens por tipo (produtividade/coesão somam sobre todas as
     legislaturas).
     """
@@ -606,9 +872,13 @@ def recalcular_indicadores(session: Session, camara_id: int) -> dict[str, int]:
         n_prod += calcular_produtividade(session, camara_id, legislatura)
         n_coesao += calcular_coesao(session, camara_id, legislatura.id)
 
+    atual = legislatura_atual(list(legislaturas))
+    n_alertas = calcular_alerta_teto(session, camara_id, atual) if atual else 0
+
     return {
         "completude": 1,
         "legislaturas": len(legislaturas),
         "produtividade": n_prod,
         "coesao": n_coesao,
+        "alertas_teto": n_alertas,
     }

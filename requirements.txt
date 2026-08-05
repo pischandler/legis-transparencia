@@ -15,3 +15,5 @@ sqladmin
 pandera
 validate-docbr
 tqdm
+duckdb
+rapidfuzz

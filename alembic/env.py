@@ -5,7 +5,9 @@ from dotenv import load_dotenv
 from sqlalchemy import engine_from_config, pool
 
 # Modelos do projeto — importados para que o autogenerate enxergue as tabelas.
-# `db.indicators` registra as tabelas de indicadores no mesmo Base.metadata.
+# `db.indicators` registra as tabelas de indicadores, `db.enriquecimento` as
+# tabelas de fontes externas (TSE etc.), ambas no mesmo Base.metadata.
+import db.enriquecimento
 import db.indicators  # noqa: F401
 from alembic import context
 from db.models import Base
