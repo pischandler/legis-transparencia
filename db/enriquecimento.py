@@ -21,6 +21,9 @@ confirmação humana preenche `doacoes_campanha_tse.parlamentar_id`.
 - `sancoes_ceis_cnep` — sanções (CEIS/CNEP, Portal da Transparência) das
   mesmas empresas de `empresas_cnpj`; cross-match por CNPJ em claro contra os
   doadores de campanha (ver `harvester/ceis_cnep/`).
+- `socios_empresas` — quadro de sócios (QSA) dessas empresas.
+- `vinculos_parlamentar_socio` — fila de revisão humana do cruzamento
+  sócio ↔ parlamentar (`db/vinculos_socio.py`), mesmo desenho do fluxo TSE.
 """
 
 from __future__ import annotations
@@ -330,6 +333,119 @@ class SocioEmpresa(Base):
     )
 
     empresa: Mapped[EmpresaCnpj] = relationship()
+
+
+class VinculoParlamentarSocio(Base):
+    """Sugestão de vínculo sócio (QSA/Receita) ↔ parlamentar-SAPL, para revisão humana.
+
+    Mesmo desenho de `VinculoParlamentarTsePendente` e pelo mesmo motivo: não
+    existe identificador comum entre o QSA da Receita e o cadastro do SAPL. O
+    QSA traz o CPF já mascarado pela fonte (`***106879**`) e este projeto não
+    guarda CPF de parlamentar (CLAUDE.md / Seção 11 do relatório), então mesmo
+    havendo documento dos dois lados a comparação não seria possível. Sobra o
+    nome, que é evidência probabilística — daí a fila de revisão.
+
+    O achado que este cruzamento procura ("parlamentar é sócio de empresa que
+    doou para campanha") é, por natureza, raro e de alto impacto reputacional.
+    Isso corta os dois lados: um falso negativo esconde algo relevante, mas um
+    falso positivo acusa publicamente uma pessoa inocente de homonímia. Por
+    isso `score_similaridade` é triagem e ordenação, nunca veredito:
+    `db/vinculos_socio.py` não confirma nada sozinho, independente do score.
+
+    **Chave do sócio: `socio_id` (FK para `socios_empresas.id`), não o par
+    `(empresa_cnpj, nome_socio)`.** Duas razões:
+
+    1. O par `(empresa_cnpj, nome_socio)` **não é único** no banco — a chave
+       natural de `socios_empresas` é `(empresa_cnpj, cpf_cnpj_socio_mascarado,
+       nome_socio)`. Homônimos dentro da mesma empresa (pai e filho com o mesmo
+       nome, caso comum em empresa familiar) são linhas distintas e legítimas;
+       chaveando pelo par, as sugestões das duas colidiriam no UNIQUE e uma
+       revisão apagaria a outra — exatamente o caso ambíguo que este fluxo
+       existe para expor.
+    2. A FK dá integridade referencial de graça: é impossível gravar sugestão
+       para um sócio que não existe, e um DELETE acidental em `socios_empresas`
+       falha alto em vez de deixar vínculo órfão apontando para o nada.
+
+    Contrapartida assumida: `socios_empresas.id` é surrogate interno, não id de
+    origem (o QSA da Receita não traz identificador de sócio). Se a tabela
+    fosse truncada e recarregada, os ids mudariam e as revisões passariam a
+    apontar para o sócio errado. Mitigação: `harvester/receita/sync.py` só faz
+    upsert pela chave natural (nunca truncate, então o id sobrevive à
+    re-sincronização), e `socio_nome`/`socio_empresa_cnpj` guardam o snapshot
+    do que foi revisado — se um dia os ids escorregarem, a divergência entre o
+    snapshot e o join fica visível em vez de silenciosa.
+
+    Duas travas de integridade no banco, iguais às do fluxo TSE:
+
+    - `uq_vinculos_socio_socio_parlamentar` — impede duplicar a mesma
+      sugestão, tornando a geração idempotente.
+    - `uq_vinculos_socio_um_confirmado_por_socio` (índice UNIQUE **parcial**,
+      só sobre `status='confirmado'`) — um sócio só pode estar confirmado para
+      UM parlamentar. Note o que isto deliberadamente **não** proíbe: o mesmo
+      `parlamentar_id` confirmado em vários `socio_id`. Uma pessoa é sócia de
+      quantas empresas quiser, e cada linha de `socios_empresas` é um par
+      (pessoa, empresa) — restringir por parlamentar apagaria participações
+      societárias legítimas, que são justamente o dado de interesse.
+    """
+
+    __tablename__ = "vinculos_parlamentar_socio"
+    __table_args__ = (
+        UniqueConstraint(
+            "socio_id",
+            "parlamentar_id",
+            name="uq_vinculos_socio_socio_parlamentar",
+        ),
+        CheckConstraint(
+            "status IN ('pendente', 'confirmado', 'rejeitado')",
+            name="status_valido",
+        ),
+        Index(
+            "uq_vinculos_socio_um_confirmado_por_socio",
+            "socio_id",
+            unique=True,
+            postgresql_where=text("status = 'confirmado'"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    socio_id: Mapped[int] = mapped_column(
+        ForeignKey("socios_empresas.id"), index=True
+    )
+    # Snapshot do que foi comparado, como estava na geração da sugestão — o
+    # revisor precisa ver exatamente o texto que produziu o score, e a decisão
+    # dele precisa continuar auditável mesmo que o QSA seja re-sincronizado
+    # depois (mesmo papel de `candidato_nome` no fluxo TSE).
+    socio_nome: Mapped[str] = mapped_column(String(200))
+    # Redundante com o join para `socios_empresas`, e de propósito: sem a
+    # empresa à vista, "FULANO DE TAL, sócio" não é revisável — é o CNPJ que
+    # diz de qual doadora se trata, que é o ponto do cruzamento.
+    socio_empresa_cnpj: Mapped[str] = mapped_column(String(14), index=True)
+
+    parlamentar_id: Mapped[int] = mapped_column(
+        ForeignKey("parlamentares.id"), index=True
+    )
+    # Qual campo do parlamentar deu o melhor score ('nome_completo' ou
+    # 'nome_parlamentar') e o texto correspondente — sem isso o revisor não tem
+    # como saber o que o algoritmo comparou de fato.
+    parlamentar_nome_comparado: Mapped[str] = mapped_column(String(200))
+    campo_comparado: Mapped[str] = mapped_column(String(20))
+    score_similaridade: Mapped[float] = mapped_column(Numeric(5, 2))
+
+    status: Mapped[str] = mapped_column(
+        String(12), default=STATUS_PENDENTE, server_default=STATUS_PENDENTE, index=True
+    )
+    # Quem revisou e quando — auditabilidade da decisão humana. NULL enquanto
+    # pendente.
+    revisado_por: Mapped[str | None] = mapped_column(String(120))
+    revisado_em: Mapped[datetime.datetime | None] = mapped_column(DateTime)
+    observacao: Mapped[str | None] = mapped_column(Text)
+
+    criado_em: Mapped[datetime.datetime | None] = mapped_column(
+        DateTime, server_default=func.now()
+    )
+
+    socio: Mapped[SocioEmpresa] = relationship()
+    parlamentar: Mapped[Parlamentar] = relationship()
 
 
 class ContratoPNCP(Base):
