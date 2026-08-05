@@ -60,6 +60,14 @@ todas as matérias, scraping de vendors proprietários, app mobile, módulo de p
 - Todo indicador derivado deve ser auditável: referenciar as fontes/registros que o
   originaram, nunca apenas o valor final.
 
+## Commits
+
+- **Nunca adicionar linha `Co-Authored-By` (ou qualquer atribuição de autoria a
+  IA) nas mensagens de commit neste repositório.** Instrução explícita do
+  usuário, repetida mais de uma vez — não é o padrão default do Claude Code, é
+  uma exceção permanente deste projeto. Vale para commits diretos, merges e
+  qualquer commit feito por subagentes trabalhando neste repo.
+
 ## Comandos úteis
 
 ```bash
