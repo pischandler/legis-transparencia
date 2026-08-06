@@ -268,6 +268,35 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/parlamentares/{parlamentar_id}/doacoes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Doações de campanha (TSE) do parlamentar, maiores primeiro (paginação por cursor)
+         * @description Doações de campanha atribuídas a este parlamentar.
+         *
+         *     **Só retorna doações de vínculos confirmados por revisão humana.** TSE e
+         *     SAPL não compartilham identificador, e o schema não guarda CPF de
+         *     parlamentar, então a ligação é por nome — probabilística. O filtro
+         *     `parlamentar_id == :id` é suficiente para garantir isso: essa coluna em
+         *     `doacoes_campanha_tse` só é preenchida por `db.vinculos.confirmar_vinculo`,
+         *     nunca pelo harvester nem pelo cálculo de similaridade. Sugestões
+         *     `pendente`/`rejeitado` são invisíveis aqui por construção, não por um
+         *     filtro adicional que alguém possa esquecer de aplicar.
+         */
+        get: operations["doacoes_parlamentar_parlamentares__parlamentar_id__doacoes_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/materias": {
         parameters: {
             query?: never;
@@ -571,6 +600,21 @@ export interface components {
              */
             has_more: boolean;
         };
+        /** CursorPage[DoacaoCampanhaOut] */
+        CursorPage_DoacaoCampanhaOut_: {
+            /** Items */
+            items: components["schemas"]["DoacaoCampanhaOut"][];
+            /**
+             * Next Cursor
+             * @description Repasse como `cursor` na próxima chamada para buscar a página seguinte; `null` quando não há mais itens.
+             */
+            next_cursor?: string | null;
+            /**
+             * Has More
+             * @description Equivalente a `next_cursor is not None` — atalho para o cliente.
+             */
+            has_more: boolean;
+        };
         /** CursorPage[FiliacaoOut] */
         CursorPage_FiliacaoOut_: {
             /** Items */
@@ -705,6 +749,43 @@ export interface components {
              * @description Equivalente a `next_cursor is not None` — atalho para o cliente.
              */
             has_more: boolean;
+        };
+        /**
+         * DoacaoCampanhaOut
+         * @description Doação de campanha (TSE) atribuída a um parlamentar.
+         *
+         *     Só existe resposta para doações cujo vínculo candidato-TSE ↔ parlamentar
+         *     foi **confirmado por revisão humana** — a rota filtra por
+         *     `parlamentar_id IS NOT NULL`, e essa coluna só é preenchida na confirmação
+         *     (ver `db/vinculos.py`). Sugestões pendentes/rejeitadas nunca aparecem aqui.
+         *
+         *     `cnpj_cpf_doador` é o CNPJ em claro quando o doador é pessoa jurídica; para
+         *     pessoa física é um hash SHA-256 (irreversível) — `tipo_documento_doador`
+         *     diz qual dos dois é, e é NULL quando o próprio TSE não identifica o doador.
+         */
+        DoacaoCampanhaOut: {
+            /** Id */
+            id: number;
+            /** Parlamentar Id */
+            parlamentar_id: number | null;
+            /** Ano Eleicao */
+            ano_eleicao: number;
+            /** Candidato Nome */
+            candidato_nome: string;
+            /** Cargo */
+            cargo: string;
+            /** Cnpj Cpf Doador */
+            cnpj_cpf_doador: string | null;
+            /** Tipo Documento Doador */
+            tipo_documento_doador: string | null;
+            /** Nome Doador */
+            nome_doador: string | null;
+            /** Valor */
+            valor: number;
+            /** Data Doacao */
+            data_doacao: string | null;
+            /** Descricao Receita */
+            descricao_receita: string | null;
         };
         /**
          * FiliacaoOut
@@ -1488,6 +1569,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CursorPage_FiliacaoOut_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    doacoes_parlamentar_parlamentares__parlamentar_id__doacoes_get: {
+        parameters: {
+            query?: {
+                /** @description Cursor opaco recebido como `next_cursor` na resposta anterior. Omitir para pedir a primeira página. */
+                cursor?: string | null;
+                /** @description Itens por página */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                parlamentar_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CursorPage_DoacaoCampanhaOut_"];
                 };
             };
             /** @description Validation Error */

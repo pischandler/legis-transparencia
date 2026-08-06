@@ -125,6 +125,28 @@ const votoHistoricoSchema = z.object({
   votacao: votacaoResumoSchema,
 });
 
+/**
+ * Doação de campanha (TSE) já atribuída a este parlamentar.
+ *
+ * A API só devolve doações de vínculo **confirmado por revisão humana** — TSE e
+ * SAPL não têm identificador comum, e a ligação é por nome, que é
+ * probabilística. Sugestões pendentes nunca chegam aqui. Não há campo de status
+ * a filtrar no cliente: se veio, foi revisado (ver `db/vinculos.py`).
+ */
+const doacaoSchema = z.object({
+  id: z.number(),
+  parlamentar_id: z.number().nullable(),
+  ano_eleicao: z.number(),
+  candidato_nome: z.string(),
+  cargo: z.string(),
+  cnpj_cpf_doador: z.string().nullable(),
+  tipo_documento_doador: z.string().nullable(),
+  nome_doador: z.string().nullable(),
+  valor: z.number(),
+  data_doacao: z.string().nullable(),
+  descricao_receita: z.string().nullable(),
+});
+
 // --- Tipos públicos (view models consumidos pelas páginas) -----------------
 
 export type Parlamentar = z.infer<typeof parlamentarSchema>;
@@ -157,6 +179,7 @@ export type MateriaComVoto = MateriaProposta & {
 
 export type Mandato = z.infer<typeof mandatoSchema>;
 export type Filiacao = z.infer<typeof filiacaoSchema>;
+export type Doacao = z.infer<typeof doacaoSchema>;
 
 export type ParlamentarDetalhe = {
   parlamentar: Parlamentar;
@@ -168,6 +191,10 @@ export type ParlamentarDetalhe = {
   mandatos: Mandato[];
   /** Trajetória partidária, mais recente primeiro. */
   filiacoes: Filiacao[];
+  /** Doações de campanha (TSE) de vínculo confirmado, maiores primeiro.
+   * Lista vazia significa "nenhum vínculo confirmado ainda" — não significa
+   * "não recebeu doação". A distinção é exibida na interface. */
+  doacoes: Doacao[];
 };
 
 export type ParlamentarIndicadores = z.infer<typeof parlamentarIndicadoresSchema>;
@@ -305,5 +332,15 @@ export async function getParlamentar(id: number): Promise<ParlamentarDetalhe | n
     return cursorPageSchema(filiacaoSchema).parse(data);
   });
 
-  return { parlamentar, materias: materiasComVoto, mandatos, filiacoes };
+  const doacoes = await walkAllPages(async (cursor) => {
+    const { data, error: doacoesError } = await apiClient.GET("/parlamentares/{parlamentar_id}/doacoes", {
+      params: { path: { parlamentar_id: id }, query: { cursor, limit: MAX_PAGE_LIMIT } },
+    });
+    if (doacoesError) {
+      throw new Error(`Falha ao buscar /parlamentares/${id}/doacoes: ${JSON.stringify(doacoesError)}`);
+    }
+    return cursorPageSchema(doacaoSchema).parse(data);
+  });
+
+  return { parlamentar, materias: materiasComVoto, mandatos, filiacoes, doacoes };
 }
