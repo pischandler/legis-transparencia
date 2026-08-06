@@ -60,6 +60,26 @@ todas as matérias, scraping de vendors proprietários, app mobile, módulo de p
 - Todo indicador derivado deve ser auditável: referenciar as fontes/registros que o
   originaram, nunca apenas o valor final.
 
+## Estado das fontes externas
+
+Rode `python -m scripts.verificar_fontes_externas` antes de tentar sincronizar
+qualquer fonte — ele distingue "sem chave" (acionável) de "bloqueado" (WAF/captcha,
+insistir não resolve). Situação conhecida:
+
+| fonte | estado | observação |
+| --- | --- | --- |
+| SAPL Cascavel | ok | concorrência 1 de propósito — a instância bloqueia acima disso |
+| IBGE | ok | agregado 6579 para população |
+| TSE | ok | ZIP nacional cacheado em `data/tse/` (não commitado) |
+| minha-receita | ok | CNPJ + QSA na mesma resposta |
+| Portal da Transparência (CEIS/CNEP) | **sem chave** | exige `chave-api-dados`; cadastro manual e gratuito. Sem ela, `sancoes_ceis_cnep` fica vazia — o que **não** é o mesmo que "nenhum doador sancionado" |
+| PNCP | **bloqueado** | a raiz responde, mas `/api/*` recebe o request e nunca devolve nada (padrão de WAF). Cliente e schema existem, sem dado real — os nomes de campo vieram de documentação de terceiros, não confirmados byte a byte |
+| Atende.net (remuneração de vereadores) | **bloqueado** | captcha Cloudflare Turnstile; ver `docs/investigacoes/atende-cascavel.md`. Caminho correto é LAI, não contornar |
+
+Ao reportar resultado de cruzamento, **sempre distinga "zero porque medimos e não
+há" de "zero porque a fonte não respondeu"** — são conclusões diferentes e
+confundi-las gera afirmação falsa num produto de transparência.
+
 ## Commits
 
 - **Nunca adicionar linha `Co-Authored-By` (ou qualquer atribuição de autoria a
