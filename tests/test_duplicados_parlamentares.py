@@ -9,9 +9,6 @@ os indicadores é que passam a mentir — então cada um tem teste próprio.
 from __future__ import annotations
 
 import datetime
-import pathlib
-import subprocess
-import sys
 
 import pytest
 from sqlalchemy import func, select, update
@@ -204,63 +201,11 @@ def _snapshot(session, ids: list[int]) -> dict[str, dict[int, int]]:
     return estado
 
 
-class TestCoberturaDeTabelas:
-    def test_lista_cobre_as_sete_tabelas_exigidas(self):
-        nomes = {spec.tabela for spec in TABELAS_COM_PARLAMENTAR}
-        assert TABELAS_OBRIGATORIAS <= nomes
-
-    def test_toda_fk_para_parlamentares_esta_na_lista(self):
-        """Regressão estrutural: uma FK nova fora da lista some da mescla.
-
-        Sem esta trava, criar uma tabela com `parlamentar_id` e esquecer de
-        registrá-la aqui deixaria seus registros apontando para um cadastro
-        marcado como duplicata — dado vivo no banco, invisível nos indicadores.
-        """
-        declaradas = {spec.tabela for spec in TABELAS_COM_PARLAMENTAR}
-        no_schema = {
-            tabela.name
-            for tabela in Base.metadata.tables.values()
-            if tabela.name != "parlamentares"
-            and any(
-                fk.column.table.name == "parlamentares"
-                for coluna in tabela.columns
-                for fk in coluna.foreign_keys
-            )
-        }
-        assert no_schema <= declaradas, f"FKs não cobertas: {no_schema - declaradas}"
-
-
-    def test_modulo_registra_sozinho_as_tabelas_que_declara(self):
-        """Regressão: `db.duplicados` importado sozinho tem de enxergar tudo.
-
-        `Base.metadata` só conhece as tabelas dos módulos importados. Quando o
-        CLI importava apenas `db.models`, as tabelas de indicador apareciam como
-        "ausentes do schema" e eram puladas — sem erro, só um relatório mentindo.
-        Nos testes o bug não aparecia (o próprio arquivo importa `db.indicators`),
-        então a verificação precisa acontecer em um processo limpo.
-        """
-        raiz = pathlib.Path(__file__).resolve().parents[1]
-        codigo = (
-            "import db.duplicados as d;"
-            "from db.models import Base;"
-            "print(','.join(s.tabela for s in d.TABELAS_COM_PARLAMENTAR"
-            " if s.tabela not in Base.metadata.tables))"
-        )
-        resultado = subprocess.run(
-            [sys.executable, "-c", codigo],
-            cwd=raiz,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        nao_registradas = set(filter(None, resultado.stdout.strip().split(",")))
-        # As tabelas do TSE só existem depois que a fonte é integrada; qualquer
-        # outra faltando é módulo que o próprio db/duplicados.py deixou de importar.
-        assert nao_registradas <= {
-            "vinculos_parlamentar_tse_pendentes",
-            "doacoes_campanha_tse",
-            "presencas_ordem_dia",
-        }, f"tabelas não registradas no metadata: {nao_registradas}"
+# A cobertura estrutural de FKs (`test_toda_fk_para_parlamentares_esta_na_lista`
+# e companhia) vive agora em `tests/regras_negocio/test_cobertura_fk.py`: é
+# invariante do schema inteiro, não comportamento deste módulo — precisa falhar
+# quando alguém cria uma tabela em QUALQUER lugar do projeto, mesmo sem tocar na
+# mesclagem.
 
 
 class TestDeteccao:
