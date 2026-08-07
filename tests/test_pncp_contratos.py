@@ -11,6 +11,7 @@ Os testes de upsert (`test_upsert_*`) usam a fixture `db_session` (Postgres real
 from __future__ import annotations
 
 import datetime
+import itertools
 from typing import Any, Self
 
 import httpx
@@ -33,9 +34,14 @@ from harvester.pncp.sync import _dedupe_by_id, _upsert_contratos
 
 
 class _FakeResponse:
-    def __init__(self, status_code: int, json_data: Any = None) -> None:
+    def __init__(
+        self, status_code: int, json_data: Any = None, text: str = ""
+    ) -> None:
         self.status_code = status_code
         self._json_data = json_data
+        # O cliente propaga o corpo em erro 4xx — é lá que o PNCP explica o que
+        # está errado (ex.: "Período maior que 365 dias.").
+        self.text = text
 
     def json(self) -> Any:
         return self._json_data
@@ -120,10 +126,13 @@ async def test_fetch_contratos_traduz_payload_para_schema_da_tabela(monkeypatch)
     itens = [_contrato_raw()]
     _patch_client(monkeypatch, {1: _pagina(itens)})
 
+    # Período curto de propósito: este teste é sobre a TRADUÇÃO do payload. Um
+    # período longo seria fatiado em várias janelas e o fake devolveria a mesma
+    # página em cada uma, inflando a contagem por artefato do mock.
     rows = await fetch_contratos(
         CNPJ_PREFEITURA_CASCAVEL,
         data_inicial=datetime.date(2024, 1, 1),
-        data_final=datetime.date(2024, 12, 31),
+        data_final=datetime.date(2024, 3, 31),
     )
 
     assert len(rows) == 1
@@ -165,7 +174,13 @@ async def test_fetch_contratos_percorre_todas_as_paginas(monkeypatch):
     pagina3 = _pagina([_contrato_raw(numeroControlePNCP="id-3")], total_paginas=3, numero_pagina=3)
     fake = _patch_client(monkeypatch, {1: pagina1, 2: pagina2, 3: pagina3})
 
-    rows = await fetch_contratos(CNPJ_PREFEITURA_CASCAVEL)
+    # Uma janela só: aqui o alvo é a paginação DENTRO da janela. Sem restringir o
+    # período, o default (2021→hoje) viraria várias janelas × 3 páginas.
+    rows = await fetch_contratos(
+        CNPJ_PREFEITURA_CASCAVEL,
+        data_inicial=datetime.date(2024, 1, 1),
+        data_final=datetime.date(2024, 3, 31),
+    )
 
     assert [r["id"] for r in rows] == ["id-1", "id-2", "id-3"]
     assert [c["pagina"] for c in fake.calls] == [1, 2, 3]
@@ -289,3 +304,186 @@ def test_upsert_lote_misto_insercao_e_atualizacao(db_session):
 
 def test_upsert_lista_vazia_nao_falha(db_session):
     assert _upsert_contratos(db_session, []) == (0, 0)
+
+
+# ---------------------------------------------------------------------------
+# Janelas de data — a API recusa período > 365 dias (HTTP 422,
+# "Período maior que 365 dias."), e o default do cliente cobre vários anos.
+# ---------------------------------------------------------------------------
+
+
+def _data_de_yyyymmdd(valor: str) -> datetime.date:
+    """Converte o formato que o cliente manda ao PNCP de volta para `date`.
+
+    Data pura, sem hora — `strptime` seria um datetime ingênuo à toa.
+    """
+    return datetime.date(int(valor[:4]), int(valor[4:6]), int(valor[6:8]))
+
+
+class _FakeClientPorJanela:
+    """Fake que registra o par (dataInicial, dataFinal) de cada chamada.
+
+    O fake principal indexa respostas por `pagina`; aqui o que importa é o
+    período pedido, então este guarda as janelas na ordem em que foram
+    consultadas.
+    """
+
+    def __init__(self, **_kwargs: Any) -> None:
+        self.janelas: list[tuple[str, str]] = []
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        return None
+
+    async def get(self, url: str, params: dict[str, Any] | None = None) -> _FakeResponse:
+        p = params or {}
+        self.janelas.append((p.get("dataInicial", ""), p.get("dataFinal", "")))
+        return _FakeResponse(204)  # sem conteúdo: isola o teste da paginação
+
+
+def _patch_por_janela(monkeypatch: pytest.MonkeyPatch) -> _FakeClientPorJanela:
+    fake = _FakeClientPorJanela()
+    monkeypatch.setattr(pncp_client.httpx, "AsyncClient", lambda *a, **k: fake)
+    return fake
+
+
+class TestJanelasDeData:
+    def test_periodo_curto_vira_uma_janela_so(self):
+        janelas = pncp_client.janelas_de_data(
+            datetime.date(2024, 1, 1), datetime.date(2024, 3, 1)
+        )
+        assert janelas == [(datetime.date(2024, 1, 1), datetime.date(2024, 3, 1))]
+
+    def test_nenhuma_janela_excede_o_limite_da_api(self):
+        """A fronteira é `dataFinal - dataInicial <= 365`, medida contra a API
+        real (365 → 200, 366 → 422). É sobre a diferença entre as datas, não
+        sobre quantas datas a janela cobre."""
+        janelas = pncp_client.janelas_de_data(
+            datetime.date(2021, 4, 1), datetime.date(2026, 8, 7)
+        )
+        assert janelas, "período de 5 anos deveria gerar janelas"
+        for inicio, fim in janelas:
+            assert (fim - inicio).days <= 365
+
+    def test_janelas_sao_contiguas_e_sem_sobreposicao(self):
+        """Sobreposição traria o mesmo contrato duas vezes (o upsert absorveria,
+        mas gastaria requisição numa API pública); lacuna perderia contrato
+        publicado exatamente na fronteira."""
+        janelas = pncp_client.janelas_de_data(
+            datetime.date(2021, 4, 1), datetime.date(2026, 8, 7)
+        )
+        for (_, fim_anterior), (inicio_seguinte, _) in itertools.pairwise(janelas):
+            assert inicio_seguinte == fim_anterior + datetime.timedelta(days=1)
+
+    def test_cobre_o_periodo_inteiro_nas_pontas(self):
+        inicio, fim = datetime.date(2021, 4, 1), datetime.date(2026, 8, 7)
+        janelas = pncp_client.janelas_de_data(inicio, fim)
+        assert janelas[0][0] == inicio
+        assert janelas[-1][1] == fim
+
+    def test_intervalo_invertido_nao_gera_janela(self):
+        assert pncp_client.janelas_de_data(
+            datetime.date(2024, 5, 1), datetime.date(2024, 1, 1)
+        ) == []
+
+    @pytest.mark.asyncio
+    async def test_fetch_fatia_o_periodo_em_varias_chamadas(self, monkeypatch):
+        """Regressão do 422: o cliente mandava o período inteiro numa requisição."""
+        fake = _patch_por_janela(monkeypatch)
+
+        await pncp_client.fetch_contratos(
+            CNPJ_PREFEITURA_CASCAVEL,
+            data_inicial=datetime.date(2021, 4, 1),
+            data_final=datetime.date(2026, 8, 7),
+        )
+
+        assert len(fake.janelas) > 1, "período de 5 anos tem de virar várias chamadas"
+        for inicio_str, fim_str in fake.janelas:
+            inicio = _data_de_yyyymmdd(inicio_str)
+            fim = _data_de_yyyymmdd(fim_str)
+            assert (fim - inicio).days <= 365
+
+
+# ---------------------------------------------------------------------------
+# Retry: só para falha transitória.
+# ---------------------------------------------------------------------------
+
+
+class _FakeClientContando:
+    """Conta requisições e devolve sempre o mesmo status."""
+
+    def __init__(self, status: int, corpo: str = "", **_kwargs: Any) -> None:
+        self._status = status
+        self._corpo = corpo
+        self.chamadas = 0
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        return None
+
+    async def get(self, url: str, params: dict[str, Any] | None = None) -> _FakeResponse:
+        self.chamadas += 1
+        return _FakeResponse(self._status, text=self._corpo)
+
+
+class TestRetrySoParaFalhaTransitoria:
+    @pytest.mark.asyncio
+    async def test_422_falha_na_primeira_sem_repetir(self, monkeypatch):
+        """Erro de parâmetro não se resolve repetindo: a resposta é idêntica.
+
+        Insistir com backoff exponencial só soma dezenas de segundos de espera e
+        ainda esconde a mensagem de validação atrás de "falhou após N tentativas".
+        """
+        fake = _FakeClientContando(422, '{"message": "Período maior que 365 dias."}')
+        monkeypatch.setattr(pncp_client.httpx, "AsyncClient", lambda *a, **k: fake)
+
+        with pytest.raises(pncp_client.PncpParametroInvalidoError) as exc:
+            await pncp_client.fetch_contratos(
+                CNPJ_PREFEITURA_CASCAVEL,
+                data_inicial=datetime.date(2024, 1, 1),
+                data_final=datetime.date(2024, 6, 1),
+            )
+
+        assert fake.chamadas == 1, "422 não pode ser re-tentado"
+        # O corpo tem de chegar ao operador — sem ele, vê-se só "422".
+        assert "Período maior que 365 dias." in str(exc.value)
+
+    @pytest.mark.asyncio
+    async def test_429_continua_sendo_re_tentado(self, monkeypatch):
+        """429 é pedido explícito para desacelerar, não erro de parâmetro."""
+        fake = _FakeClientContando(429)
+        monkeypatch.setattr(pncp_client.httpx, "AsyncClient", lambda *a, **k: fake)
+        monkeypatch.setattr(pncp_client.asyncio, "sleep", _sleep_instantaneo)
+
+        with pytest.raises(pncp_client.PncpClientError):
+            await pncp_client.fetch_contratos(
+                CNPJ_PREFEITURA_CASCAVEL,
+                data_inicial=datetime.date(2024, 1, 1),
+                data_final=datetime.date(2024, 6, 1),
+            )
+
+        assert fake.chamadas > 1, "429 deve ser re-tentado"
+
+    @pytest.mark.asyncio
+    async def test_500_continua_sendo_re_tentado(self, monkeypatch):
+        fake = _FakeClientContando(500)
+        monkeypatch.setattr(pncp_client.httpx, "AsyncClient", lambda *a, **k: fake)
+        monkeypatch.setattr(pncp_client.asyncio, "sleep", _sleep_instantaneo)
+
+        with pytest.raises(pncp_client.PncpClientError):
+            await pncp_client.fetch_contratos(
+                CNPJ_PREFEITURA_CASCAVEL,
+                data_inicial=datetime.date(2024, 1, 1),
+                data_final=datetime.date(2024, 6, 1),
+            )
+
+        assert fake.chamadas > 1, "5xx deve ser re-tentado"
+
+
+async def _sleep_instantaneo(_segundos: float) -> None:
+    """Evita que o backoff real (segundos) faça o teste demorar."""
+    return

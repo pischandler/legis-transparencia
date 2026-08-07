@@ -63,7 +63,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -84,6 +84,19 @@ REQUEST_TIMEOUT_SECONDS = 30.0
 # default de `data_inicial` quando o chamador não especifica um período.
 LEI_14133_VIGENCIA = date(2021, 4, 1)
 
+# A API recusa período maior que 365 dias, respondendo HTTP 422 com
+# `{"message": "Período maior que 365 dias.", ...}`.
+#
+# A fronteira foi medida, não deduzida do texto: `dataFinal - dataInicial` de
+# 365 dias responde 200; 366 responde 422. Ou seja, o limite é sobre a
+# DIFERENÇA entre as datas, não sobre a contagem de dias cobertos (uma janela de
+# 2024-01-01 a 2024-12-31 tem 366 datas e passa). Deduzir do texto levaria a um
+# passo de 364 e a ~1 requisição extra por ano coletado, contra uma API pública.
+#
+# O default de `data_inicial` é 2021, então a consulta padrão já ultrapassa o
+# limite e PRECISA ser fatiada — não é caso de borda, é o caminho normal.
+MAX_DIAS_POR_JANELA = 365
+
 # CNPJs de Cascavel (PR) — obtidos por busca pública (Receita Federal/Portal da
 # Transparência), NÃO pela API do PNCP (ver docstring do módulo). Usados como
 # default de `fetch_contratos_cascavel`.
@@ -102,6 +115,17 @@ class PncpClientError(Exception):
 
 class PncpOrgaoNaoEncontradoError(PncpClientError):
     """A API respondeu 404 para o órgão/CNPJ consultado."""
+
+
+class PncpParametroInvalidoError(PncpClientError):
+    """A API recusou os parâmetros da consulta (4xx que não 429).
+
+    Separada de `PncpClientError` porque exige tratamento oposto: erro de
+    parâmetro não se resolve com repetição. O PNCP devolve uma mensagem útil no
+    corpo (ex.: `{"message": "Período maior que 365 dias."}`), então a mensagem
+    da exceção carrega o corpo — sem ele, o operador vê só "422" e não sabe o
+    que corrigir.
+    """
 
 
 # ---------------------------------------------------------------------------
@@ -216,7 +240,15 @@ async def _get(
 ) -> dict[str, Any] | None:
     """GET com retry/backoff. Retorna `None` para HTTP 204 (sem resultados — ver
     ressalva no manual do PNCP: consultas sem dados retornam 204, não 200 com array
-    vazio)."""
+    vazio).
+
+    **Retry só vale para falha transitória**: timeout, erro de transporte, 5xx e
+    429. Qualquer outro 4xx é erro de parâmetro — repetir a mesma requisição
+    produz exatamente a mesma resposta, então insistir só multiplica a espera
+    (com backoff exponencial, quatro tentativas somam dezenas de segundos) e
+    ainda esconde a mensagem de validação atrás de um "falhou após N tentativas".
+    Nesses casos falha na primeira, propagando o corpo da resposta.
+    """
     attempt = 0
     while True:
         attempt += 1
@@ -229,9 +261,17 @@ async def _get(
                     f"PNCP retornou 404 para {url} com params={params} — "
                     "órgão/CNPJ provavelmente não encontrado."
                 )
+            # 429 fica de fora: é pedido explícito para desacelerar, não erro de
+            # parâmetro, e o caminho correto é justamente esperar e repetir.
+            if 400 <= response.status_code < 500 and response.status_code != 429:
+                raise PncpParametroInvalidoError(
+                    f"PNCP recusou a consulta a {url} com HTTP "
+                    f"{response.status_code}. params={params} | "
+                    f"resposta: {response.text[:500]}"
+                )
             response.raise_for_status()
             return response.json()
-        except PncpOrgaoNaoEncontradoError:
+        except (PncpOrgaoNaoEncontradoError, PncpParametroInvalidoError):
             raise
         except (httpx.TransportError, httpx.HTTPStatusError) as exc:
             if attempt > MAX_RETRIES:
@@ -250,6 +290,60 @@ async def _get(
             await asyncio.sleep(delay)
         except ValueError as exc:  # json.JSONDecodeError é subclasse de ValueError
             raise PncpClientError(f"Resposta do PNCP em {url} não é JSON válido: {exc}") from exc
+
+
+def janelas_de_data(
+    inicio: date, fim: date, max_dias: int = MAX_DIAS_POR_JANELA
+) -> list[tuple[date, date]]:
+    """Fatia [inicio, fim] em janelas que respeitam o limite da API.
+
+    Ambas as pontas são inclusivas na consulta do PNCP, então uma janela de
+    `max_dias` de passo cobre `max_dias + 1` datas. As janelas são contíguas e
+    não se sobrepõem — sobreposição traria o mesmo contrato duas vezes, o que o
+    upsert absorveria, mas gastaria requisição à toa numa API pública.
+    """
+    if inicio > fim:
+        return []
+    janelas: list[tuple[date, date]] = []
+    atual = inicio
+    while atual <= fim:
+        proximo_fim = min(atual + timedelta(days=max_dias), fim)
+        janelas.append((atual, proximo_fim))
+        atual = proximo_fim + timedelta(days=1)
+    return janelas
+
+
+async def _fetch_janela(
+    http: httpx.AsyncClient,
+    url: str,
+    cnpj: str,
+    inicio: date,
+    fim: date,
+    page_size: int,
+) -> list[dict[str, Any]]:
+    """Busca uma janela já dentro do limite, paginando até esgotar."""
+    params: dict[str, Any] = {
+        "cnpjOrgao": cnpj,
+        "dataInicial": inicio.strftime("%Y%m%d"),
+        "dataFinal": fim.strftime("%Y%m%d"),
+        "tamanhoPagina": page_size,
+        "pagina": 1,
+    }
+
+    first_payload = await _get(http, url, params)
+    if first_payload is None:  # 204: janela sem contratos
+        return []
+
+    first_page = _PaginaContratos.model_validate(first_payload)
+    rows = [_to_row(PncpContrato.model_validate(item)) for item in first_page.data]
+
+    for pagina in range(2, max(1, first_page.totalPaginas) + 1):
+        payload = await _get(http, url, {**params, "pagina": pagina})
+        if payload is None:
+            continue
+        page = _PaginaContratos.model_validate(payload)
+        rows.extend(_to_row(PncpContrato.model_validate(item)) for item in page.data)
+    return rows
 
 
 async def fetch_contratos(
@@ -272,52 +366,41 @@ async def fetch_contratos(
     período de publicação); default de `data_inicial` é a vigência da Lei 14.133/2021
     (não há contratos sob o regime atual antes disso) e `data_final` é hoje.
 
-    Pagina automaticamente até esgotar `totalPaginas`. Loga quantos contratos foram
-    retornados ao final.
+    **O período é fatiado em janelas de até 365 dias** (`MAX_DIAS_POR_JANELA`)
+    porque a API rejeita intervalos maiores com HTTP 422. Uma consulta com os
+    defaults cobre vários anos, então o normal é várias janelas — cada uma
+    paginada até esgotar. Contrato publicado exatamente na fronteira não é
+    contado duas vezes: as janelas são contíguas, não sobrepostas.
     """
     cnpj = "".join(ch for ch in orgao_codigo if ch.isdigit())
     inicio = data_inicial or LEI_14133_VIGENCIA
     fim = data_final or datetime.now(UTC).date()
     page_size = max(1, min(page_size, MAX_PAGE_SIZE))
     url = f"{base_url.rstrip('/')}/v1/contratos"
-    params: dict[str, Any] = {
-        "cnpjOrgao": cnpj,
-        "dataInicial": inicio.strftime("%Y%m%d"),
-        "dataFinal": fim.strftime("%Y%m%d"),
-        "tamanhoPagina": page_size,
-        "pagina": 1,
-    }
+    janelas = janelas_de_data(inicio, fim)
 
     rows: list[dict[str, Any]] = []
     async with httpx.AsyncClient(timeout=timeout, headers=HTTP_HEADERS) as http:
-        first_payload = await _get(http, url, params)
-        if first_payload is None:
-            logger.info(
-                "PNCP: 0 contratos para cnpjOrgao=%s entre %s e %s (204 sem conteúdo).",
-                cnpj,
-                inicio,
-                fim,
+        for janela_inicio, janela_fim in janelas:
+            da_janela = await _fetch_janela(
+                http, url, cnpj, janela_inicio, janela_fim, page_size
             )
-            return rows
-
-        first_page = _PaginaContratos.model_validate(first_payload)
-        rows.extend(_to_row(PncpContrato.model_validate(item)) for item in first_page.data)
-
-        total_paginas = max(1, first_page.totalPaginas)
-        for pagina in range(2, total_paginas + 1):
-            payload = await _get(http, url, {**params, "pagina": pagina})
-            if payload is None:
-                continue
-            page = _PaginaContratos.model_validate(payload)
-            rows.extend(_to_row(PncpContrato.model_validate(item)) for item in page.data)
+            logger.info(
+                "PNCP: %d contrato(s) em %s..%s (cnpjOrgao=%s).",
+                len(da_janela),
+                janela_inicio,
+                janela_fim,
+                cnpj,
+            )
+            rows.extend(da_janela)
 
     logger.info(
-        "PNCP: %d contratos retornados para cnpjOrgao=%s entre %s e %s (%d página(s)).",
+        "PNCP: %d contratos no total para cnpjOrgao=%s entre %s e %s (%d janela(s)).",
         len(rows),
         cnpj,
         inicio,
         fim,
-        total_paginas,
+        len(janelas),
     )
     return rows
 
