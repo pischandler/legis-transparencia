@@ -208,11 +208,23 @@ async def _sync_parlamentares(
         # a conhece e não pode desfazê-la a cada coleta.
         preserve_cols=("mesclado_em_parlamentar_id",),
     )
-    return _redirecionar_mesclados(session, id_by_sapl)
+    # `ativo` NÃO entra em `preserve_cols`: é dado legítimo da fonte e precisa
+    # ser atualizado a cada coleta. O que a fonte não pode fazer é desfazer a
+    # promoção da mescla — daí o mapa abaixo, com o `ativo` recém-vindo do SAPL
+    # por parlamentar, que `_redirecionar_mesclados` usa para recompor o valor
+    # do canônico (ver a docstring de lá).
+    ativo_por_parlamentar = {
+        id_by_sapl[row["sapl_id_origem"]]: bool(row["ativo"])
+        for row in rows
+        if row["sapl_id_origem"] in id_by_sapl
+    }
+    return _redirecionar_mesclados(session, id_by_sapl, ativo_por_parlamentar)
 
 
 def _redirecionar_mesclados(
-    session: Session, id_by_sapl: dict[int, int]
+    session: Session,
+    id_by_sapl: dict[int, int],
+    ativo_por_parlamentar: dict[int, bool] | None = None,
 ) -> dict[int, int]:
     """Aponta os cadastros já mesclados para o seu id canônico.
 
@@ -222,8 +234,25 @@ def _redirecionar_mesclados(
     gravados de novo no id absorvido — refazendo a divisão do histórico que a
     mescla acabou de corrigir, sem nenhum sinal de erro.
 
-    Reafirma também `ativo = false` nesses cadastros, porque essa coluna *é*
-    sobrescrita pela fonte (ver `Parlamentar.ativo`).
+    Reafirma `ativo = false` nos absorvidos e **repõe a promoção de `ativo` no
+    canônico**, porque essa coluna *é* sobrescrita pela fonte a cada coleta.
+
+    A promoção precisa ser refeita aqui porque a mescla e a fonte discordam por
+    construção. `db/duplicados.py` faz o canônico herdar `ativo=true` de
+    qualquer membro do grupo, já que o canônico é escolhido por volume de
+    atuação em plenário — o que tende a favorecer o cadastro ANTIGO, que o SAPL
+    reporta como inativo, enquanto o mandato em curso está no cadastro recente,
+    que foi absorvido. Sem repor, cada `sync-sapl` reverte a mescla e o
+    parlamentar em exercício some de `GET /parlamentares?ativo=true`.
+
+    Aconteceu de fato em Cascavel: Alécio Espínola e Aldonir Cabral voltaram a
+    `ativo=false` após uma coleta, apesar de mandato até 2028. A regra de
+    negócio `test_canonico_em_exercicio_esta_ativo` foi quem pegou.
+
+    `ativo_por_parlamentar` traz o `ativo` recém-lido da fonte, por
+    `parlamentar_id` — precisa vir de fora porque, no banco, o valor dos
+    absorvidos acaba de ser forçado para `false` e não serve mais como
+    evidência de que a pessoa está em exercício.
     """
     if not id_by_sapl:
         return id_by_sapl
@@ -247,6 +276,31 @@ def _redirecionar_mesclados(
         .where(Parlamentar.__table__.c.id.in_(list(mesclados)))
         .values(ativo=False)
     )
+
+    # Canônicos que devem voltar a ativo: aqueles em que a fonte reporta algum
+    # membro do grupo (o próprio canônico ou um absorvido) como ativo. Só
+    # promove, nunca rebaixa — mesma regra de `db/duplicados.py`: "algum
+    # cadastro da pessoa está ativo" é evidência de que ela está ativa, e um
+    # cadastro obsoleto inativo não prova o contrário.
+    ativo_por_parlamentar = ativo_por_parlamentar or {}
+    canonicos_a_promover = {
+        canonico
+        for absorvido, canonico in mesclados.items()
+        if ativo_por_parlamentar.get(absorvido) or ativo_por_parlamentar.get(canonico)
+    }
+    if canonicos_a_promover:
+        session.execute(
+            update(Parlamentar.__table__)
+            .where(Parlamentar.__table__.c.id.in_(sorted(canonicos_a_promover)))
+            .values(ativo=True)
+        )
+        logger.info(
+            "%d canônico(s) tiveram ativo=true reposto após a coleta "
+            "(a fonte reporta o cadastro absorvido como ativo): %s",
+            len(canonicos_a_promover),
+            sorted(canonicos_a_promover),
+        )
+
     session.commit()
     logger.info(
         "%d cadastro(s) mesclado(s) redirecionado(s) para o id canônico: %s",

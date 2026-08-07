@@ -603,6 +603,75 @@ class TestMesclaSobreviveAoHarvester:
         s.refresh(duplicado)
         assert duplicado.ativo is False
 
+    def test_coleta_nao_reverte_a_promocao_de_ativo_do_canonico(self, cenario):
+        """Regressão real: `make sync-sapl` desfazia a promoção da mescla.
+
+        `ativo` vem da fonte e é sobrescrito a cada coleta (não está em
+        `preserve_cols`, e não deve estar — é dado legítimo do SAPL). O problema
+        é que a mescla e a fonte discordam por construção: o canônico é escolhido
+        por volume de atuação em plenário, o que favorece o cadastro ANTIGO, que
+        o SAPL reporta como inativo; o mandato em curso está no cadastro recente,
+        que foi absorvido e cujo `ativo` é forçado para false.
+
+        Sem repor a promoção, cada coleta devolvia o canônico para `ativo=false`
+        e o parlamentar em exercício sumia de `GET /parlamentares?ativo=true`.
+        Aconteceu em Cascavel com Alécio Espínola e Aldonir Cabral, que têm
+        mandato até 2028.
+        """
+        s = cenario["session"]
+        canonico_id, dup_id = cenario["canonico"].id, cenario["duplicado"].id
+        aplicar_merge(s, canonico_id, [dup_id])
+
+        # Estado após uma coleta real: a fonte diz que o canônico (cadastro
+        # antigo) está inativo e que o absorvido (cadastro atual) está ativo.
+        s.execute(
+            update(Parlamentar.__table__)
+            .where(Parlamentar.__table__.c.id == canonico_id)
+            .values(ativo=False)
+        )
+        s.commit()
+
+        _redirecionar_mesclados(
+            s,
+            {1: canonico_id, 44: dup_id},
+            {canonico_id: False, dup_id: True},
+        )
+
+        s.expire_all()
+        assert s.get(Parlamentar, canonico_id).ativo is True, (
+            "a coleta reverteu a promoção da mescla — o parlamentar em exercício "
+            "sumiria da listagem pública de ativos"
+        )
+        assert s.get(Parlamentar, dup_id).ativo is False, (
+            "o cadastro absorvido tem de continuar inativo"
+        )
+
+    def test_coleta_nao_promove_canonico_de_grupo_todo_inativo(self, cenario):
+        """A reposição só promove; não inventa atividade.
+
+        Se a fonte reporta o grupo inteiro como inativo, o canônico continua
+        inativo — é o caso legítimo de quem encerrou o mandato (em Cascavel,
+        Dorival Lino). Promover aqui marcaria como em exercício quem não está.
+        """
+        s = cenario["session"]
+        canonico_id, dup_id = cenario["canonico"].id, cenario["duplicado"].id
+        aplicar_merge(s, canonico_id, [dup_id])
+        s.execute(
+            update(Parlamentar.__table__)
+            .where(Parlamentar.__table__.c.id == canonico_id)
+            .values(ativo=False)
+        )
+        s.commit()
+
+        _redirecionar_mesclados(
+            s,
+            {1: canonico_id, 44: dup_id},
+            {canonico_id: False, dup_id: False},
+        )
+
+        s.expire_all()
+        assert s.get(Parlamentar, canonico_id).ativo is False
+
 
 class _SessionLocalFalso:
     """Faz o CLI usar a sessão do teste (transação revertida no teardown)."""
